@@ -1,1 +1,128 @@
-# cutline-sql-leakcheck
+# sql-leakcheck
+
+Catch training-data SQL that uses rows which were **not knowable at prediction time**.
+
+A customer buys something on Monday. The row reaches the warehouse on Wednesday. You build a training example for a prediction made on Tuesday:
+
+```sql
+LEFT JOIN purchases p
+  ON p.user_id = e.user_id
+  AND p.purchased_at <= e.predicted_at   -- looks right, and leaks
+```
+
+Monday is before Tuesday, so the purchase is counted. On Tuesday nobody could have seen it. The model trains on information it will never have in production, and its offline score is too good.
+
+sql-leakcheck checks for this in two ways:
+
+- **`verify`** runs your query on a DuckDB file, hides the rows that arrived after each cutoff, and shows which example changed. It needs data.
+- **`check`** reads only the SQL and flags joins with no bound on arrival time. It needs no data.
+
+## Try it
+
+You need [uv](https://docs.astral.sh/uv/). From a clone of this repository:
+
+```bash
+uv run sql-leakcheck demo
+```
+
+It runs five small queries through both checks: two missing or wrong bounds, one correct query, one bad fix, and one leak that changes which rows exist. To keep the files, add `--dir demo-files`. Then:
+
+```console
+$ sql-leakcheck verify demo-files/queries/02_late_arrival.sql --db demo-files/demo.duckdb
+LEAK EXPOSED  spend
+  example 1, cutoff 2024-01-02 09:00:00
+  baseline: 60.0    with later-known purchases rows removed: 10.0
+  source: purchases (reproduced alone), known by ingested_at
+  affected: 1 of 2 tested examples (spend: 1)
+  tested: 1 of 1 cutoff x 1 change
+Notes:
+  - Assumed knowable at the cutoff: training_examples columns user_id. A label among them would not be detected.
+  - Value-raising skipped: no raise_column configured, so leaks hidden by MAX() were not tested.
+  - Floats match within 1e-09 absolute or 1e-09 relative.
+```
+
+```console
+$ sql-leakcheck check demo-files/queries/02_late_arrival.sql
+demo-files/queries/02_late_arrival.sql:11:1: LEAK001  purchases r
+  the join to purchases is bounded on event time, but this source is known by ingested_at. A row that happened before the cutoff and arrived after it is still used. Add to ON: AND r.seen <= e.predicted_at
+  trace: r.seen -> purchases.ingested_at
+```
+
+## Set up your project
+
+Put `leakcheck.yml` next to your queries, or in any folder above them:
+
+```yaml
+version: 1
+examples:
+  table: training_examples     # one row per prediction, without the label
+  id: [example_id]
+  cutoff: predicted_at         # what was knowable is decided at this moment
+sources:
+  purchases:
+    event_time: purchased_at
+    available_time: ingested_at
+    known_by: available_time   # required: available_time or event_time
+    raise_column: amount       # optional: a number that verify may raise
+  country_codes:
+    static: true               # no time column; never changed
+tolerance: {absolute: 1e-9, relative: 1e-9}   # floats only
+```
+
+- A row was knowable if its `known_by` time is **at or before** the cutoff.
+- `known_by` has no default. Choosing `event_time` assumes rows arrive instantly, and every report says so.
+- The cutoff and `known_by` columns must have the same type. A `DATE` is never compared with a `TIMESTAMP`.
+- Your query must return the example ID, at least one feature, and exactly one row per example.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Nothing found. For `verify` this includes sampled runs, and the coverage is printed |
+| `1` | A leak: a reproduced one from `verify`, or `LEAK001` from `check` |
+| `2` | Not fully checked: missing or repeated rows, an unstable query, an unsupported query, bad input, or a crash |
+
+A leak wins over `2`. Add `--format json` for machine-readable output.
+
+## How `verify` works
+
+1. It opens your database read-only and turns off file, network and extension access.
+2. It runs the query, then runs it again, then with the source rows in reverse order. If the results differ, the query is `INCONCLUSIVE`, and so are queries using `random()` or `now()`.
+3. For each distinct cutoff, it hides the rows known only after it, one source at a time and then all together. Only the examples **with that cutoff** are compared.
+4. With `raise_column`, it also lifts later-known values above the maximum. This exposes some leaks that hiding rows cannot, such as those behind `MAX()`.
+5. Every difference is run again before it is reported. A source is named only if changing it alone reproduces the difference.
+
+By default it tests an even sample of up to 200 cutoffs. Use `--max-cutoffs all` to test every one.
+
+## What `check` understands
+
+It gives one verdict per join: `LEAK001`, `NO FINDING` or `NOT ANALYZED`.
+
+It handles `INNER` and `LEFT` joins from the examples table, directly or through one CTE that only selects and renames columns. A bound must be a plain `known_by <= cutoff` or `<` between the right two aliases. It does not analyze `OR` in a `WHERE`, `BETWEEN`, date arithmetic, windows, subqueries, nested CTEs, set operations or other join types. If the arrival time is used anywhere else, such as in a `FILTER` or `CASE`, the bound may be there, so it says `NOT ANALYZED` instead of guessing.
+
+`NO FINDING` covers that one join, not the whole query.
+
+## Limits
+
+**A clean result is not proof that a query has no leak.** It means that these changes, on this data, exposed nothing.
+
+- **Sampling** can miss leaks that affect few cutoffs.
+- **Labels:** leave them out of the examples table. A label used as a feature is not detected. Each report lists the examples columns it assumed were knowable.
+- **Overwritten rows:** a table that is updated in place cannot show what it held at an earlier cutoff. Use append-only sources.
+- **Leaks between examples**, such as an average over all examples, are not detected, because the examples table is never changed.
+- **`MIN()`:** a leak hidden behind a larger late value is missed. Values are only raised, never lowered.
+- **Row order:** the reversed run lowers the risk of an unstable query, but does not prove that ties are broken the same way every time. A query that picks the *middle* of three tied rows passes it.
+- **`check` can raise a false alarm** if a join is safe for a reason it cannot see, such as `p.snapshot_date = e.snapshot_date` on snapshots that always arrive in time. Run `verify` to settle it.
+- **DuckDB SQL only.** The DuckDB and sqlglot versions are capped, because the checks depend on their details.
+
+## Development
+
+```bash
+uv sync
+uv run pytest -n auto
+uv run ruff check && uv run mypy
+```
+
+The tests include random databases with planted leaks, where the named examples must match the truth exactly, and generated queries where the static verdict must agree with a real run.
+
+Next steps are in [docs/ROADMAP.md](docs/ROADMAP.md). MIT licence.
