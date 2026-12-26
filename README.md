@@ -1,5 +1,7 @@
 # sql-leakcheck
 
+[![CI](https://github.com/AdityaSidham/cutline-sql-leakcheck/actions/workflows/ci.yml/badge.svg)](https://github.com/AdityaSidham/cutline-sql-leakcheck/actions/workflows/ci.yml)
+
 Catch training-data SQL that uses rows which were **not knowable at prediction time**.
 
 A customer buys something on Monday. The row reaches the warehouse on Wednesday. You build a training example for a prediction made on Tuesday:
@@ -19,13 +21,21 @@ sql-leakcheck checks for this in two ways:
 
 ## Try it
 
-You need [uv](https://docs.astral.sh/uv/). From a clone of this repository:
+You need [uv](https://docs.astral.sh/uv/). This runs the demo without a clone:
 
 ```bash
+uvx --from git+https://github.com/AdityaSidham/cutline-sql-leakcheck sql-leakcheck demo
+```
+
+Or from a clone:
+
+```bash
+git clone https://github.com/AdityaSidham/cutline-sql-leakcheck
+cd cutline-sql-leakcheck
 uv run sql-leakcheck demo
 ```
 
-It runs five small queries through both checks: two missing or wrong bounds, one correct query, one bad fix, and one leak that changes which rows exist. To keep the files, run `uv run sql-leakcheck demo --dir demo-files`. Then:
+It runs five small queries through both checks: two missing or wrong bounds, one correct query, one bad fix, and one leak that changes which rows exist. To keep the files, run `uv run sql-leakcheck demo --dir demo-files` in the clone. Then:
 
 ```console
 $ uv run sql-leakcheck verify demo-files/queries/02_late_arrival.sql --db demo-files/demo.duckdb
@@ -50,10 +60,10 @@ demo-files/queries/02_late_arrival.sql:11:1: LEAK001  purchases r
 
 ## Set up your project
 
-Install the command once, from your clone of this repository. It then works in any folder without `uv run`:
+Install the command once. It then works in any folder without `uv run`:
 
 ```bash
-uv tool install .
+uv tool install git+https://github.com/AdityaSidham/cutline-sql-leakcheck
 ```
 
 Put `leakcheck.yml` next to your queries, or in any folder above them:
