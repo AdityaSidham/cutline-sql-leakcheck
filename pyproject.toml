@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sql-leakcheck"
+version = "0.1.0"
+description = "Catch training-data SQL that uses rows which were not knowable at prediction time."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["sql", "duckdb", "data-leakage", "machine-learning", "feature-engineering", "linter"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Quality Assurance",
+  "Typing :: Typed",
+]
+dependencies = [
+  # Both ranges are capped on purpose: the checks depend on parser and engine details.
+  "duckdb>=2.0.1,<2.1",
+  "sqlglot>=30.41,<31",
+  "pydantic>=2.7,<3",
+  "pyyaml>=6,<7",
+]
+
+[project.scripts]
+sql-leakcheck = "sql_leakcheck.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-cov>=5", "pytest-xdist>=3.6", "hypothesis>=6.100", "ruff>=0.9", "mypy>=1.14", "types-PyYAML"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sql_leakcheck"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "C4", "PT", "RET", "PIE"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]  # one query per line reads better
+
+[tool.mypy]
+strict = true
+files = ["src"]

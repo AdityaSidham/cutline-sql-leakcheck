@@ -1,0 +1,12 @@
+version: 1
+
+examples:
+  table: training_examples      # one row per prediction, and no label
+  id: [example_id]
+  cutoff: predicted_at          # what was knowable is decided at this moment
+
+sources:
+  purchases:
+    event_time: purchased_at    # when the customer paid
+    available_time: ingested_at # when the row reached the warehouse
+    known_by: available_time    # which of the two decides when we could have known
