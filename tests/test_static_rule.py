@@ -3,10 +3,12 @@ from pathlib import Path
 
 import duckdb
 import pytest
+from conftest import CONFIG as CONFIG_TEXT
 from conftest import P, R, S, make_config
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from sql_leakcheck.config import parse_config
 from sql_leakcheck.models import CheckResult, CheckVerdict, JoinResult, LeakcheckError
 from sql_leakcheck.static_rule import check
 from sql_leakcheck.verify import verify
@@ -299,6 +301,95 @@ def test_real_leaks_are_still_reported(query: str) -> None:
     assert set(found.values()) <= {OK}
 
 
+# A bounded row must also stay with its own example.
+
+JOINED = (
+    "WITH j AS (SELECT e.id, e.u, p.amount FROM ex e LEFT JOIN p ON p.u = e.u AND p.seen <= e.cut)"
+)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        JOINED
+        + ", a AS (SELECT u, sum(amount) s FROM j GROUP BY u) SELECT DISTINCT j.id, a.s FROM j JOIN a USING (u)",
+        JOINED + " SELECT DISTINCT id, (SELECT sum(amount) FROM j x WHERE x.u = j.u) v FROM j",
+        JOINED + " SELECT unnest(list(id)) AS id, sum(amount) v FROM j GROUP BY u",
+        JOINED + " SELECT max(id) AS id, sum(amount) v FROM j GROUP BY u",
+        JOINED + " SELECT s.u AS id, (SELECT sum(amount) FROM j) v FROM s",
+        "SELECT unnest(list(DISTINCT e.id)) id, sum(p.amount) v FROM ex e JOIN p ON p.u = e.u AND p.seen <= e.cut GROUP BY e.u",
+        "SELECT e.id, sum(p.amount) v FROM ex e JOIN p ON p.u = e.u AND p.seen <= e.cut GROUP BY ROLLUP (e.id)",
+        "SELECT e.id, sum(p.amount) v FROM ex e JOIN p ON p.u = e.u AND p.seen <= e.cut GROUP BY CUBE (e.id)",
+        "SELECT e.id, sum(p.amount) v FROM ex e JOIN p ON p.u = e.u AND p.seen <= e.cut GROUP BY GROUPING SETS ((e.id), ())",
+        "SELECT p.u AS id, sum(p.amount) v FROM ex e JOIN p ON p.u = e.u AND p.seen <= e.cut GROUP BY 1",
+        "WITH j(a, b) AS (SELECT e.id, p.amount FROM ex e JOIN p ON p.u = e.u AND p.seen <= e.cut) SELECT a AS id, b FROM j",
+    ],
+)
+def test_rows_that_may_reach_other_examples_are_not_a_pass(query: str) -> None:
+    assert only(query).verdict is SKIP
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        JOINED + " SELECT id, sum(amount) v FROM j GROUP BY id",
+        JOINED + " SELECT j.id, s.grp, sum(j.amount) v FROM j LEFT JOIN s USING (u) GROUP BY ALL",
+        JOINED
+        + ", k AS (SELECT id AS x, amount FROM j) SELECT x AS id, max(amount) v FROM k GROUP BY 1",
+        "SELECT * FROM (SELECT e.id, sum(p.amount) v FROM ex e JOIN p ON p.u = e.u AND p.seen <= e.cut GROUP BY e.id) t",
+        "SELECT e.*, p.amount FROM ex e LEFT JOIN p ON p.u = e.u AND p.seen <= e.cut",
+        "SELECT id, sum(p.amount) v FROM ex e LEFT JOIN p ON p.u = e.u AND p.seen <= e.cut GROUP BY id",
+    ],
+)
+def test_steps_that_keep_the_example_id_still_pass(query: str) -> None:
+    assert only(query).verdict is OK
+
+
+def test_every_part_of_a_composite_id_is_needed() -> None:
+    config = parse_config(CONFIG_TEXT.format(sources=P % "").replace("id: id", "id: [id, u]"))
+    query = "SELECT e.id{} , sum(p.amount) v FROM ex e JOIN p ON p.u = e.u AND p.seen <= e.cut GROUP BY ALL"
+    assert check(query.format(", e.u"), config).joins[0].verdict is OK
+    assert "example ID 'u'" in check(query.format(""), config).joins[0].message
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["p.arrived <= e.day", "e.day >= p.arrived", "date_diff('day', p.arrived, e.day) >= 0", "p.arrived < '2024-01-01'",
+     "(p.arrived <= e.day) = true", "p.arrived BETWEEN e.day - 9 AND e.day", "p.pid IN (SELECT u FROM s)",
+     "EXISTS (SELECT 1 FROM s WHERE s.u = p.pid)", "greatest(p.arrived, e.day) = e.day"],
+)  # fmt: skip
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT e.id, sum(p.amount) v FROM ex e JOIN p ON p.u = e.u WHERE {} GROUP BY 1",
+        "SELECT e.id, sum(p.amount) v FROM ex e JOIN p ON p.u = e.u AND {} GROUP BY 1",
+        "SELECT e.id, sum(CASE WHEN {} THEN p.amount END) v FROM ex e JOIN p ON p.u = e.u GROUP BY 1",
+    ],
+)
+def test_a_bound_on_another_time_column_is_not_a_leak(query: str, condition: str) -> None:
+    assert only(query.format(condition)).verdict is SKIP
+
+
+@pytest.mark.parametrize(
+    "where", ["p.amount > 5", "p.kind = 'web'", "e.day > '2024-01-01'", "p.amount IS NOT NULL"]
+)
+def test_plain_filters_do_not_hide_a_leak(where: str) -> None:
+    assert only(Q.format(on="", rest=f" WHERE {where}")).verdict is LEAK
+
+
+def test_suggested_fixes_are_valid_sql() -> None:
+    names = "version: 1\nexamples: {table: ex, id: id, cutoff: cut off}\nsources:\n  order: {available_time: seen at, known_by: available_time}\n"
+    query = (
+        'SELECT E.id, count(*) v FROM ex E JOIN "order" "My P" ON "My P".u = E.u{} GROUP BY E.id'
+    )
+    message = check(query.format(""), parse_config(names)).joins[0].message
+    assert message.endswith('Add to ON: AND "My P"."seen at" <= E."cut off"')
+    fixed = query.format(" " + message.split("Add to ON: ")[1])
+    assert check(fixed, parse_config(names)).joins[0].verdict is OK
+    using = only("SELECT e.id, sum(p.amount) AS v FROM ex e JOIN p USING (u) GROUP BY 1").message
+    assert "rewrite it as ON and add: AND p.seen <= e.cut" in using
+
+
 @pytest.mark.parametrize(
     ("query", "message"),
     [
@@ -431,6 +522,13 @@ SIMPLE = st.sampled_from(
         "{p}.amount > 0",
     ]
 )
+LATER = [
+    "SELECT id, coalesce(sum(amount), 0) v FROM j GROUP BY id",
+    "SELECT DISTINCT id, (SELECT coalesce(sum(amount), 0) FROM j x WHERE x.u = j.u) v FROM j",
+    ", k AS (SELECT u, coalesce(sum(amount), 0) v FROM j GROUP BY u) SELECT DISTINCT j.id, k.v FROM j JOIN k USING (u)",
+    "SELECT unnest(list(DISTINCT id)) AS id, coalesce(sum(amount), 0) v FROM j GROUP BY u",
+    "SELECT j.id, s.k, coalesce(max(j.amount), 0) v FROM j LEFT JOIN s USING (u) GROUP BY ALL",
+]
 # Mostly shapes the rule understands, so that many queries reach a real verdict.
 PARTS = st.one_of(SIMPLE, SIMPLE, SIMPLE, SIMPLE, CONDITIONS)
 
@@ -455,7 +553,12 @@ def queries(draw: st.DrawFn) -> str:
         values.append(f"coalesce(sum({value}){inside}, 0) AS v_{alias}")
     where = draw(st.one_of(*[st.none()] * 5, PARTS))
     filters = f" WHERE {where.format(p='a', **names)}" if where else ""
-    return f"{head}SELECT e.id, {', '.join(values)} FROM ex e{joins}{filters} GROUP BY e.id"
+    plain = f"{head}SELECT e.id, {', '.join(values)} FROM ex e{joins}{filters} GROUP BY e.id"
+    if len(values) > 1 or draw(st.booleans()):
+        return plain
+    # Then a later step, which may or may not mix examples.
+    start = f"{head}{',' if head else 'WITH'} j AS (SELECT e.id, e.u, a.amount FROM ex e{joins}{filters}) "
+    return start + draw(st.sampled_from(LATER))
 
 
 @settings(
@@ -470,7 +573,7 @@ def test_static_verdicts_agree_with_real_runs(database: Path, query: str) -> Non
     found = {join.verdict for join in joins}
     if SKIP in found:
         return
-    result = verify(query, database, make_config(P % ""))
+    result = verify(query, database, make_config(P % "", S))
     if found == {OK}:
         assert not result.witnesses, "NO FINDING on every join, but the verifier exposed a leak"
     elif result.verdict != "ROW COVERAGE ERROR":  # a WHERE filter can drop whole examples

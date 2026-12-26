@@ -112,8 +112,11 @@ class Sandbox:
         try:
             rows = self.rows(f"DESCRIBE SELECT * FROM {self.original(name)}")
         except duckdb.Error:
+            hint = ""
+            if "." in name and '"' not in name:
+                hint = f". If the dot is part of the table's name, write '\"{name}\"'"
             raise LeakcheckError(
-                f"table '{name}' is in the config but not in the database"
+                f"table '{name}' is in the config but not in the database{hint}"
             ) from None
         return {str(row[0]).casefold(): Column(str(row[0]), str(row[1])) for row in rows}
 

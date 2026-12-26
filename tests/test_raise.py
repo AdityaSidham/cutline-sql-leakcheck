@@ -1,5 +1,5 @@
 import pytest
-from conftest import JOIN, SAFE, TABLES, Check, P, R, S, seen
+from conftest import JOIN, SAFE, TABLES, Check, P, R, S, T, seen
 
 from sql_leakcheck.config import TableName
 from sql_leakcheck.lineage import key_use
@@ -209,3 +209,13 @@ def test_table_name_rules() -> None:
 
 def test_safe_query_with_all_sources(run: Check) -> None:
     assert seen(run(SAFE, RAISED, R, S)) == set()
+
+
+def test_a_row_known_exactly_at_the_cutoff_is_never_raised(run: Check) -> None:
+    exact = TABLES.replace(
+        "TIMESTAMP '2023-12-29', TIMESTAMP '2023-12-29'", f"TIMESTAMP '2023-12-29', TIMESTAMP '{T}'"
+    )
+    query = JOIN.format(value="coalesce(max(p.amount), 0)", bound="AND p.seen <= e.cut")
+    result = run(query, P % ", raise_column: amount", sql=exact)
+    assert result.verdict is VerifyVerdict.NO_LEAK_EXPOSED
+    assert result.coverage.kinds_of_change == 2

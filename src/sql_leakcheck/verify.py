@@ -95,6 +95,9 @@ class _Verifier:
         self._problems: list[Problem] = []
         self._raises: dict[str, _Raise] = {}
         self._coverage = Coverage()
+        self._noisy: set[int] = set()  # features whose floats depend on the order of rows
+        self._close: dict[tuple[int, int], tuple[Difference, str]] = {}
+        self._rounded: set[tuple[int, int]] = set()
 
     def run(self, max_cutoffs: int | None) -> VerifyResult:
         facts = inspect_query(self._sandbox.connection, self._query, self._config)
@@ -226,9 +229,11 @@ class _Verifier:
             result = self._sandbox.make(label, self._query)
         except duckdb.Error:
             return False
-        return self._contract.violation(result) is None and not self._contract.differences(
-            self._base, result
-        )
+        if self._contract.violation(result) is not None:
+            return False
+        compared = self._contract.compare(self._base, result)
+        self._noisy |= {difference.feature_order for difference in compared.close}
+        return not compared.differences
 
     # Raising values
 
@@ -391,7 +396,12 @@ class _Verifier:
             result = self._sandbox.make("changed", self._query)
             if problem := self._contract.violation(result, order):
                 return _Outcome(problem=Problem(problem.verdict, f"with {what}: {problem.reason}"))
-            return _Outcome(self._contract.differences(self._base, result, order))
+            compared = self._contract.compare(self._base, result, order)
+            for difference in compared.close:
+                place = (difference.example_order, difference.feature_order)
+                self._close.setdefault(place, (difference, what))
+            self._rounded |= {(d.example_order, d.feature_order) for d in compared.rounding}
+            return _Outcome(compared.differences)
         except duckdb.Error as error:
             return _Outcome(
                 problem=_inconclusive(f"with {what}, the query failed: {reason(error)}")
@@ -416,6 +426,7 @@ class _Verifier:
             elif outcome.differences:
                 suspects.append((experiment, outcome.differences))
         witnesses = self._confirm(suspects)
+        self._describe_close({w.place[1:] for w in witnesses})
         if witnesses:
             verdict = VerifyVerdict.LEAK_EXPOSED
         elif any(p.verdict is VerifyVerdict.INVALID_COMPARISON for p in self._problems):
@@ -425,6 +436,34 @@ class _Verifier:
         else:
             verdict = VerifyVerdict.NO_LEAK_EXPOSED
         return VerifyResult(verdict, witnesses, self._problems, self._coverage, self._notes)
+
+    def _describe_close(self, exposed: set[tuple[int, int]]) -> None:
+        """Never let a change below the float tolerance pass without a word."""
+        close = {place: seen for place, seen in self._close.items() if place not in exposed}
+        rounded = self._rounded - exposed - close.keys()
+        if self._config.tolerance.widened:
+            if count := len(close) + len(rounded):
+                self._notes.append(
+                    f"{count} float value(s) changed by less than the configured tolerance."
+                )
+            return
+        real = [close[place] for place in sorted(close) if place[1] not in self._noisy]
+        if count := len(rounded) + len(close) - len(real):
+            self._notes.append(
+                f"{count} float value(s) changed by less than the tolerance, which was treated as "
+                "rounding."
+            )
+        if real:
+            first, what = real[0]
+            self._problems.append(
+                _inconclusive(
+                    f"{len(real)} float value(s) changed by less than the tolerance, but by more "
+                    f"than rounding usually does. The first is {first.feature} of example "
+                    f"{', '.join(first.example)}: {first.baseline} became {first.changed} with "
+                    f"{what}. Set a smaller tolerance to count this as a leak, or a larger one to "
+                    "accept it"
+                )
+            )
 
     def _confirm(self, suspects: list[tuple[Experiment, list[Difference]]]) -> list[Witness]:
         """Rerun the baseline once, and each experiment that showed a difference."""

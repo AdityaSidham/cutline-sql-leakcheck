@@ -7,6 +7,7 @@ the tool test the wrong thing.
 from __future__ import annotations
 
 import math
+import re
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
@@ -28,6 +29,8 @@ CONFIG_NAMES = ("leakcheck.yml", "leakcheck.yaml", ".leakcheck.yml")
 
 Location = tuple[str | int, ...]
 
+_TABLE = re.compile(r'\s*(?:"((?:[^"]|"")+)"|([^".\s][^.]*?))\s*(\.|$)')
+
 
 class KnownBy(StrEnum):
     AVAILABLE_TIME = "available_time"
@@ -45,7 +48,10 @@ def _name(value: str) -> str:
 
 
 class TableName(BaseModel):
-    """A one- or two-part table name. DuckDB names are case-insensitive, so keys are too."""
+    """A one- or two-part table name. DuckDB names are case-insensitive, so keys are too.
+
+    As in SQL, double quotes allow a dot inside a name: ``"daily.sales"``.
+    """
 
     model_config = ConfigDict(frozen=True)
     schema_name: str
@@ -53,9 +59,15 @@ class TableName(BaseModel):
 
     @classmethod
     def parse(cls, text: str) -> TableName:
-        parts = [part.strip() for part in text.split(".")]
-        if len(parts) > 2 or not all(parts):
-            raise ValueError(f"'{text}' is not a table name; use 'table' or 'schema.table'")
+        parts: list[str] = []
+        place, more = 0, True
+        while more:
+            match = _TABLE.match(text, place)
+            if match is None or len(parts) == 2:
+                raise ValueError(f"'{text}' is not a table name; use 'table' or 'schema.table'")
+            quoted, plain, end = match.groups()
+            parts.append(quoted.replace('""', '"') if quoted else plain.strip())
+            place, more = match.end(), end == "."
         return cls(schema_name=parts[0] if len(parts) == 2 else "main", table=parts[-1])
 
     @property
@@ -136,6 +148,11 @@ class Source(_Strict):
 class Tolerance(_Strict):
     absolute: float = 1e-9
     relative: float = 1e-9
+
+    @property
+    def widened(self) -> bool:
+        """Whether the user chose to accept larger changes than the defaults do."""
+        return self.absolute > 1e-9 or self.relative > 1e-9
 
     @field_validator("absolute", "relative")
     @classmethod

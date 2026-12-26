@@ -9,7 +9,7 @@ from conftest import JOIN, SAFE, TABLES, Check, P, R, S, make_config, seen
 
 from sql_leakcheck.guard import CLOCK_NAMES
 from sql_leakcheck.models import ChangeKind, LeakcheckError, VerifyVerdict
-from sql_leakcheck.verify import Cutoff, _sample, verify
+from sql_leakcheck.verify import Cutoff, Experiment, _sample, _Verifier, verify
 
 SUM = "coalesce(sum(p.amount), 0)"
 
@@ -364,3 +364,105 @@ def test_differences_are_reproducible(database: Callable[..., Path]) -> None:
     path = database()
     first = verify(CANCEL, path, make_config())
     assert verify(CANCEL, path, make_config()) == first
+
+
+# Confirmation reruns
+
+
+def test_a_difference_that_does_not_repeat_is_not_a_leak(
+    run: Check, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original, calls = _Verifier._run, []
+
+    def once(self: _Verifier, experiment: Experiment) -> object:
+        calls.append(experiment)
+        outcome = original(self, experiment)
+        if calls.count(experiment) > 1:
+            outcome.differences.clear()
+        return outcome
+
+    monkeypatch.setattr(_Verifier, "_run", once)
+    result = run(JOIN.format(value="coalesce(sum(p.amount), 0)", bound=""))
+    assert (result.verdict, result.witnesses) == (VerifyVerdict.INCONCLUSIVE, [])
+    assert "did not repeat" in result.problems[0].reason
+
+
+def test_a_baseline_that_does_not_repeat_is_not_a_leak(
+    run: Check, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = _Verifier._repeats
+    monkeypatch.setattr(
+        _Verifier, "_repeats", lambda self, label: label != "confirm" and original(self, label)
+    )
+    result = run(JOIN.format(value="coalesce(sum(p.amount), 0)", bound=""))
+    assert (result.verdict, result.witnesses) == (VerifyVerdict.INCONCLUSIVE, [])
+    assert "the baseline did not repeat" in result.problems[0].reason
+
+
+def test_a_cutoff_equal_to_the_last_arrival_has_nothing_to_hide(run: Check) -> None:
+    last = TABLES + "INSERT INTO ex VALUES (4, 2, TIMESTAMP '2024-01-06');"
+    cover = run(SAFE, P % "", sql=last).coverage
+    assert (cover.cutoffs_total, cover.cutoffs_testable, cover.cutoffs_tested) == (3, 2, 2)
+
+
+def test_duplicates_outside_the_compared_group_do_not_matter(run: Check) -> None:
+    # Hiding rows at the first cutoff leaves example 2 with a tie, but only example 1 is compared.
+    tables = """
+    CREATE TABLE ex AS SELECT * FROM (VALUES (1, 1, TIMESTAMP '2024-01-02'), (2, 2, TIMESTAMP '2024-01-05')) v(id, u, cut);
+    CREATE TABLE p AS SELECT * FROM (VALUES (1, 5.0, TIMESTAMP '2024-01-01'), (2, 1.0, TIMESTAMP '2024-01-01'),
+      (2, 2.0, TIMESTAMP '2024-01-01'), (2, 3.0, TIMESTAMP '2024-01-04')) v(u, amount, seen);
+    """
+    query = (
+        "SELECT e.id, p.amount v FROM ex e JOIN p ON p.u = e.u AND p.seen = "
+        "(SELECT max(x.seen) FROM p x WHERE x.u = e.u AND x.seen <= e.cut)"
+    )
+    result = run(query, "  p: {available_time: seen, known_by: available_time}", sql=tables)
+    assert (result.verdict, result.problems) == (VerifyVerdict.NO_LEAK_EXPOSED, [])
+
+
+# Changes below the float tolerance
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        ("1e12 + coalesce(sum(p.amount), 0)", "1000000000065.0 became 1000000000010.0"),
+        ("coalesce(sum(p.amount), 0) * 1e-12", "6.5e-11 became 1e-11"),
+    ],
+)
+def test_a_change_below_the_tolerance_is_never_silent(run: Check, value: str, shown: str) -> None:
+    result = run(JOIN.format(value=value, bound=""), P % "")
+    assert result.verdict is VerifyVerdict.INCONCLUSIVE
+    assert result.problems[0].reason.startswith(
+        "3 float value(s) changed by less than the tolerance"
+    )
+    assert shown in result.problems[0].reason
+    assert run(JOIN.format(value=value, bound="AND p.seen <= e.cut"), P % "").exit_code == 0
+
+
+def test_a_last_digit_change_is_rounding_even_if_reversing_matches(run: Check) -> None:
+    # Hiding rows makes DuckDB add the same floats in another order.
+    tables = """
+    CREATE TABLE ex AS SELECT i AS id, i % 4 AS u, TIMESTAMP '2024-01-10' + to_hours(i * 7) AS cut FROM range(8) t(i);
+    CREATE TABLE p AS SELECT i % 4 AS u, 100.0 + pow(1.7, i) AS amount,
+      TIMESTAMP '2024-01-08' + to_hours(i * 5 + (i % 4) * 9) AS seen FROM range(36) t(i);
+    """
+    query = "SELECT e.id, sum(p.amount) AS v FROM ex e LEFT JOIN p ON p.u = e.u AND p.amount > 0 AND p.seen <= e.cut GROUP BY e.id"
+    result = run(query, "  p: {available_time: seen, known_by: available_time}", sql=tables)
+    assert (result.verdict, result.problems) == (VerifyVerdict.NO_LEAK_EXPOSED, [])
+    assert any("treated as rounding" in note for note in result.notes)
+
+
+def test_rounding_noise_in_a_correct_query_still_passes(run: Check) -> None:
+    tables = """
+    CREATE TABLE ex AS SELECT i AS id, i % 3 AS u, TIMESTAMP '2024-01-01' + to_hours(i::INT) AS cut FROM range(60) t(i);
+    CREATE TABLE p AS SELECT i % 3 AS u, sqrt(i) AS amount, TIMESTAMP '2023-12-30' + to_minutes(((i * 7919) % 9000)::INT) AS seen
+    FROM range(3000) t(i);
+    """
+    for value in ("sum(p.amount)", "avg(p.amount)", "stddev(p.amount)"):
+        result = run(
+            JOIN.format(value=value, bound="AND p.seen <= e.cut"),
+            "  p: {available_time: seen, known_by: available_time}",
+            sql=tables,
+        )
+        assert (result.verdict, result.problems) == (VerifyVerdict.NO_LEAK_EXPOSED, [])

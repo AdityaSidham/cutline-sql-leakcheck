@@ -13,17 +13,21 @@ from dataclasses import dataclass
 import duckdb
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.duckdb import DuckDB
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope
+from sqlglot.tokenizer_core import TokenType
 
 from .config import Config, Source, TableName
 from .guard import inspect_query
 from .models import CheckResult, CheckVerdict, JoinResult, LeakcheckError
+from .sandbox import quote
 from .source import SourceText
 
 logging.getLogger("sqlglot").setLevel(logging.CRITICAL)
 
 _INEQUALITIES = (exp.LT, exp.LTE, exp.GT, exp.GTE, exp.Between)
+_COMPARISONS = (*_INEQUALITIES, exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.NullSafeNEQ)
 _EITHER = (exp.Or, exp.Xor)
 _CLAUSES = (exp.Select, exp.Group, exp.Order, exp.Where, exp.Having, exp.And, exp.Tuple)
 _STAR_CHANGES = ("except", "except_", "replace", "rename")
@@ -53,11 +57,17 @@ class _Joined:
     table: exp.Table
     clocks: frozenset[str]
     events: frozenset[str]
+    shown: str
     cte: _Reference | None
 
     @property
     def alias(self) -> str:
         return self.reference.alias
+
+    @property
+    def clock(self) -> str:
+        """The arrival time as this SELECT must write it."""
+        return f"{_sql(self.reference.node.alias_or_name)}.{_sql(self.shown)}"
 
 
 def check(query: str, config: Config) -> CheckResult:
@@ -191,7 +201,7 @@ class _Checker:
                 return None
             raise _NotAnalyzed(_why_not_joined(scope))
         clock = frozenset({source.clock.casefold()})
-        return _Joined(name, source, reference, table, clock, _events(source), None)
+        return _Joined(name, source, reference, table, clock, _events(source), source.clock, None)
 
     def _through_cte(
         self, inner: _Reference | None, name: str, source: Source, table: exp.Table
@@ -200,8 +210,14 @@ class _Checker:
         outputs = _projection(inner)
         clocks = frozenset(out for out, base in outputs.items() if base == source.clock.casefold())
         events = frozenset(out for out, base in outputs.items() if base in _events(source))
+        written = {item.alias_or_name.casefold(): item.alias_or_name for item in _selects(inner)}
+        shown = written[min(clocks)] if clocks else source.clock
         if "*" in outputs:
-            clocks, events = frozenset({source.clock.casefold()}), _events(source)
+            clocks, events, shown = (
+                frozenset({source.clock.casefold()}),
+                _events(source),
+                source.clock,
+            )
         uses = [
             reference
             for reference in self._references
@@ -210,7 +226,7 @@ class _Checker:
         ]
         if not uses:
             raise _NotAnalyzed("this CTE is never used")
-        return [_Joined(name, source, use, table, clocks, events, inner) for use in uses]
+        return [_Joined(name, source, use, table, clocks, events, shown, inner) for use in uses]
 
     # Judging one join
 
@@ -259,14 +275,14 @@ class _Checker:
         where = _conjuncts(where_node.this if (where_node := select.args.get("where")) else None)
         in_where = any(direct(condition, joined.clocks) for condition in where)
         if in_where or any(direct(condition, joined.clocks) for condition in on):
+            self._refuse_mixed_examples(scope, examples)
             note = None
             if _word(join, "side") == "LEFT" and not any(direct(c, joined.clocks) for c in on):
                 note = (
                     "the bound is in WHERE, so examples with no matching history are dropped. "
                     "Move it into ON to keep them"
                 )
-            clock = f"{joined.alias}.{_shown(joined.clocks)}"
-            message = f"{clock} is bounded by the cutoff. This covers this join only"
+            message = f"{joined.clock} is bounded by the cutoff. This covers this join only"
             return self._result(
                 CheckVerdict.NO_FINDING, joined.name, node, joined.table, message, joined, note
             )
@@ -293,9 +309,48 @@ class _Checker:
         self._refuse_bound_elsewhere(joined, join, allowed)
         return self._leak(joined, examples, by_event)
 
+    def _refuse_mixed_examples(self, scope: Scope, alias: str) -> None:
+        """A bounded row is safe only for its own example, so rows must not reach other examples.
+
+        Follow the joined rows to the final SELECT. While every step passes the example's ID on as
+        a plain column, SQL itself guarantees that no step grouped several examples together.
+        """
+        names = [name.casefold() for name in self._config.examples.id]
+        while True:
+            select = scope.expression
+            line = self._line(select)
+            group = select.args.get("group")
+            if group is not None and group.find(exp.GroupingSets, exp.Rollup, exp.Cube):
+                raise _NotAnalyzed(f"grouping sets can combine examples (line {line})")
+            names = [_carried(select, alias, name, line) for name in names]
+            if scope.is_root:
+                return
+            uses = [
+                reference
+                for reference in self._references
+                if isinstance(reference.source, Scope) and reference.source.expression is select
+            ]
+            if len(uses) != 1:
+                raise _NotAnalyzed(
+                    f"the result of the SELECT on line {line} is not read exactly once, so rows "
+                    "bounded for one example may reach another"
+                )
+            [use] = uses
+            holder = select.parent.args.get("alias") if select.parent is not None else None
+            if not (use.scope.is_root or use.scope.is_cte or use.scope.is_derived_table) or (
+                isinstance(holder, exp.TableAlias) and holder.args.get("columns")
+            ):
+                raise _NotAnalyzed(
+                    f"the result of the SELECT on line {line} is used in a way that may combine "
+                    "examples"
+                )
+            scope, alias = use.scope, use.alias
+
     def _leak(self, joined: _Joined, examples: str, by_event: bool) -> JoinResult:
         clock = joined.config.clock
-        cutoff = f"{examples}.{self._config.examples.cutoff}"
+        start = joined.reference.scope.expression.args
+        written = (start.get("from_") or start["from"]).this.alias_or_name
+        cutoff = f"{_sql(written)}.{_sql(self._config.examples.cutoff)}"
         if by_event:
             problem = (
                 f"the join to {joined.name} is bounded on event time, but this source is known by "
@@ -306,11 +361,14 @@ class _Checker:
                 f"the join to {joined.name} has no time bound, so examples can match rows that "
                 "became known after their cutoff"
             )
-        if joined.clocks:
-            fix = f"Add to ON: AND {joined.alias}.{_shown(joined.clocks)} <= {cutoff}"
-        else:
-            fix = f"Select {clock} in the CTE, then bound it in ON with <= {cutoff}"
         node = joined.reference.node
+        if not joined.clocks:
+            fix = f"Select {_sql(clock)} in the CTE, then bound it in ON with <= {cutoff}"
+        elif node.parent is not None and node.parent.args.get("using"):
+            bound = f"{joined.clock} <= {cutoff}"
+            fix = f"USING cannot hold a bound, so rewrite it as ON and add: AND {bound}"
+        else:
+            fix = f"Add to ON: AND {joined.clock} <= {cutoff}"
         return self._result(
             CheckVerdict.LEAK001, joined.name, node, joined.table, f"{problem}. {fix}", joined
         )
@@ -337,6 +395,12 @@ class _Checker:
                 )
             if name == self._cutoff and self._may_bound(column, joined, join):
                 raise _NotAnalyzed(f"the cutoff is also used in a condition on line {line}")
+        for node in self._tree.find_all(*_COMPARISONS, exp.In, exp.Exists):
+            columns = [c for c in node.find_all(exp.Column) if id(c) not in allowed]
+            if any(self._may_be(c, joined) for c in columns) and not _is_plain(node, frozenset()):
+                raise _NotAnalyzed(
+                    f"this condition may bound the join: {_short(node)} (line {self._line(node)})"
+                )
 
     def _may_be(self, column: exp.Column, joined: _Joined) -> bool:
         """Whether a column could carry a time of this join, erring towards yes."""
@@ -418,7 +482,7 @@ class _Checker:
         if joined is not None:
             end = f"{joined.name}.{joined.config.clock}"
             if joined.clocks:
-                trace = (f"{alias}.{_shown(joined.clocks)}", end)
+                trace = (joined.clock, end)
             else:
                 trace = (alias, f"{joined.name} ({joined.config.clock} is not selected by the CTE)")
         return JoinResult(verdict, name, alias, line, column, message, trace, note)
@@ -433,8 +497,41 @@ def _word(join: exp.Expr, key: str) -> str:
     return str(join.args.get(key) or "").upper()
 
 
-def _shown(names: frozenset[str]) -> str:
-    return min(names)
+def _sql(name: str) -> str:
+    """The name as it must be written in SQL, quoted only if it has to be."""
+    try:
+        tokens = DuckDB().tokenize(name)
+    except SqlglotError:
+        tokens = []
+    plain = len(tokens) == 1 and tokens[0].token_type is TokenType.VAR and tokens[0].text == name
+    return name if plain else quote(name)
+
+
+def _selects(reference: _Reference) -> list[exp.Expr]:
+    select = reference.scope.expression
+    return list(select.selects) if isinstance(select, exp.Select) else []
+
+
+def _carried(select: exp.Expr, alias: str, name: str, line: int) -> str:
+    """The output name under which ``alias.name`` is passed on unchanged."""
+    for item in select.selects if isinstance(select, exp.Select) else []:
+        if item.is_star:
+            star = item.this if isinstance(item, exp.Column) else item
+            table = item.table.casefold() if isinstance(item, exp.Column) else ""
+            if table in {"", alias} and not any(star.args.get(key) for key in _STAR_CHANGES):
+                return name
+            continue
+        column = item.unalias()
+        if (
+            isinstance(column, exp.Column)
+            and column.name.casefold() == name
+            and column.table.casefold() in {"", alias}
+        ):
+            return str(item.alias_or_name.casefold())
+    raise _NotAnalyzed(
+        f"the SELECT on line {line} does not return the example ID '{name}' as a plain column, so "
+        "it may combine rows from several examples"
+    )
 
 
 def _short(node: exp.Expr) -> str:
@@ -541,6 +638,10 @@ def _is_plain(condition: exp.Expr, times: frozenset[str]) -> bool:
     columns = list(condition.find_all(exp.Column))
     if any(column.name.casefold() in times for column in columns):
         return False
+    for comparison in condition.find_all(*_COMPARISONS):
+        for side in comparison.iter_expressions():
+            if len({column.table.casefold() for column in side.find_all(exp.Column)}) > 1:
+                return False  # such as date_diff('day', p.arrived, e.day) >= 0
     for comparison in condition.find_all(*_INEQUALITIES):
         sides = [_bare(side) for side in comparison.iter_expressions()]
         numbers = [side for side in sides if _is_number(side)]

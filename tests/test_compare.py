@@ -163,3 +163,25 @@ def test_composite_ids(database, tmp_path) -> None:  # type: ignore[no-untyped-d
     query = "SELECT e.u, e.cut_day, count(p.u) AS n FROM ex e LEFT JOIN p USING (u) GROUP BY ALL"
     first = verify(query, path, config).witnesses[0].difference
     assert (first.example, first.baseline, first.changed) == (("1", "2024-01-02"), "3", "1")
+
+
+@pytest.mark.parametrize("value", ["{}", "[{}]", "{{'k': {}}}"])
+def test_a_change_of_case_counts_despite_a_collation(run: Check, value: str) -> None:
+    tables = """
+    CREATE TABLE ex AS SELECT 1 AS id, 1 AS u, TIMESTAMP '2024-01-02' AS cut;
+    CREATE TABLE p AS SELECT * FROM (VALUES (1, 'A', TIMESTAMP '2024-01-01'), (1, 'a', TIMESTAMP '2024-01-09')) v(u, k, seen);
+    """
+    shown = value.format("max(p.k) COLLATE NOCASE")
+    query = f"SELECT e.id, {shown} AS v FROM ex e JOIN p ON p.u = e.u GROUP BY e.id"
+    assert (
+        run(query, "  p: {available_time: seen, known_by: available_time}", sql=tables).exit_code
+        == 1
+    )
+
+
+def test_every_feature_of_a_wide_table_is_compared(run: Check) -> None:
+    values = ", ".join(f"coalesce(sum(p.amount), 0) + {i} AS v{i}" for i in range(250))
+    result = run(f"SELECT e.id, {values} FROM ex e LEFT JOIN p ON p.u = e.u GROUP BY e.id", P % "")
+    assert {w.difference.feature for w in result.witnesses} == {f"v{i}" for i in range(250)}
+    places = [w.place for w in result.witnesses]
+    assert places == sorted(places)

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from numbers import Real
 
 from .config import Config, Tolerance
@@ -19,7 +19,10 @@ _FLOAT = re.compile(r"\b(FLOAT|DOUBLE)\b")
 _INTERVAL = re.compile(r"\bINTERVAL\b")
 _LOSSY_IN_PYTHON = re.compile(r"\b(INTERVAL|TIMESTAMP_NS|TIME_NS)\b")
 _INTEGER = re.compile(r"^U?(TINY|SMALL|BIG|HUGE)?INT(EGER)?$")
+_TEXT = re.compile(r"\bVARCHAR\b")
 _SHOWN = 5
+_ROUNDING = Tolerance(absolute=1e-13, relative=1e-13)  # adding the same floats in another order
+_CHUNK = 100  # features per query; DuckDB plans very wide queries slowly
 
 
 def same_value(left: object, right: object, tolerance: Tolerance) -> bool:
@@ -54,12 +57,36 @@ class Feature:
     def has_float(self) -> bool:
         return bool(_FLOAT.search(self.column.type))
 
-    def differs(self) -> str:
-        name = quote(self.column.name)
-        left, right = f"b.{name}", f"r.{name}"
+    def compared(self, alias: str) -> str:
+        """What to compare, as a list of SQL expressions."""
+        value = f"{alias}.{quote(self.column.name)}"
         if _INTERVAL.search(self.column.type):  # DuckDB treats 1 month and 30 days as equal
-            left, right = f"CAST({left} AS VARCHAR)", f"CAST({right} AS VARCHAR)"
-        return f"{left} IS DISTINCT FROM {right}"
+            return f"CAST({value} AS VARCHAR)"
+        if _TEXT.search(self.column.type):  # bytes, because a collation can equate 'A' and 'a'
+            exact = f"encode(CAST({value} AS VARCHAR))"
+            return exact if self.column.type == "VARCHAR" else f"{value}, {exact}"
+        return value
+
+    def differs(self) -> str:
+        return _distinct([self])
+
+
+def _distinct(features: list[Feature]) -> str:
+    left = ", ".join(feature.compared("b") for feature in features)
+    right = ", ".join(feature.compared("r") for feature in features)
+    return f"row({left}) IS DISTINCT FROM row({right})"
+
+
+@dataclass
+class Comparison:
+    """Real differences, and floats that changed by less than the tolerance.
+
+    ``rounding`` holds the changes in the last digits, ``close`` the larger ones.
+    """
+
+    differences: list[Difference] = field(default_factory=list)
+    close: list[Difference] = field(default_factory=list)
+    rounding: list[Difference] = field(default_factory=list)
 
 
 class Contract:
@@ -189,50 +216,68 @@ class Contract:
             "row, including examples with no matching history",
         )
 
+    def compare(self, baseline: str, result: str, cutoff: int | None = None) -> Comparison:
+        """Examples whose row or features differ, optionally for one cutoff only."""
+        ids = [f"CAST(x.k{index} AS VARCHAR)" for index in range(len(self._id_names))]
+        group = f"x.cut = {cutoff} AND" if cutoff is not None else ""
+        joined = (
+            f"FROM {self.examples} x JOIN {baseline} b ON {self._match('b')} "
+            f"LEFT JOIN {result} r ON {self._match('r')} WHERE {group}"
+        )
+        found = Comparison()
+        for row in self._sandbox.rows(
+            f"SELECT x.ord, {', '.join(ids)} {joined} r.rowid IS NULL ORDER BY x.ord"
+        ):
+            example = tuple(str(value) for value in row[1:])
+            found.differences.append(Difference(example, int(str(row[0])), None, -1, None, None))
+        for start in range(0, len(self.features), _CHUNK):
+            features = self.features[start : start + _CHUNK]
+            columns = ["x.ord", *ids]
+            for feature in features:
+                name = quote(feature.column.name)
+                columns += [f"CAST(b.{name} AS VARCHAR)", f"CAST(r.{name} AS VARCHAR)"]
+                columns += [f"b.{name}", f"r.{name}"] if feature.has_float else ["NULL", "NULL"]
+                columns.append(feature.differs())
+            changed = f"r.rowid IS NOT NULL AND {_distinct(features)}"
+            wide = len(self.features) > _CHUNK  # then a cheap first look pays off
+            if wide and not self._sandbox.count(f"SELECT count(*) {joined} {changed}"):
+                continue
+            for row in self._sandbox.rows(
+                f"SELECT {', '.join(columns)} {joined} {changed} ORDER BY x.ord"
+            ):
+                self._sort_out(row, features, found)
+        found.differences.sort(key=lambda d: (d.example_order, d.feature_order))
+        found.close.sort(key=lambda d: (d.example_order, d.feature_order))
+        return found
+
+    def _sort_out(
+        self, row: tuple[object, ...], features: list[Feature], found: Comparison
+    ) -> None:
+        first = 1 + len(self._id_names)
+        example = tuple(str(value) for value in row[1:first])
+        for index, feature in enumerate(features):
+            shown_b, shown_r, raw_b, raw_r, differs = row[first + index * 5 :][:5]
+            if not differs:
+                continue
+            difference = Difference(
+                example,
+                int(str(row[0])),
+                feature.column.name,
+                feature.order,
+                None if shown_b is None else str(shown_b),
+                None if shown_r is None else str(shown_r),
+            )
+            if not (feature.has_float and same_value(raw_b, raw_r, self._tolerance)):
+                found.differences.append(difference)
+            elif same_value(raw_b, raw_r, _ROUNDING):
+                found.rounding.append(difference)
+            else:
+                found.close.append(difference)
+
     def differences(
         self, baseline: str, result: str, cutoff: int | None = None
     ) -> list[Difference]:
-        """Examples whose row or features differ, optionally for one cutoff only."""
-        columns = ["x.ord", "r.rowid IS NULL"]
-        columns += [f"CAST(x.k{index} AS VARCHAR)" for index in range(len(self._id_names))]
-        first = len(columns)
-        for feature in self.features:
-            name = quote(feature.column.name)
-            columns += [f"CAST(b.{name} AS VARCHAR)", f"CAST(r.{name} AS VARCHAR)"]
-            columns += [f"b.{name}", f"r.{name}"] if feature.has_float else ["NULL", "NULL"]
-            columns.append(feature.differs())
-        changed = " OR ".join(["r.rowid IS NULL", *(f.differs() for f in self.features)])
-        group = f"x.cut = {cutoff} AND" if cutoff is not None else ""
-        rows = self._sandbox.rows(
-            f"SELECT {', '.join(columns)} FROM {self.examples} x "
-            f"JOIN {baseline} b ON {self._match('b')} "
-            f"LEFT JOIN {result} r ON {self._match('r')} "
-            f"WHERE {group} ({changed}) ORDER BY x.ord"
-        )
-        found = []
-        for row in rows:
-            order = int(str(row[0]))
-            example = tuple(str(value) for value in row[2:first])
-            if row[1]:
-                found.append(Difference(example, order, None, -1, None, None))
-                continue
-            for index, feature in enumerate(self.features):
-                shown_b, shown_r, raw_b, raw_r, differs = row[first + index * 5 :][:5]
-                if not differs:
-                    continue
-                if feature.has_float and same_value(raw_b, raw_r, self._tolerance):
-                    continue
-                found.append(
-                    Difference(
-                        example,
-                        order,
-                        feature.column.name,
-                        feature.order,
-                        None if shown_b is None else str(shown_b),
-                        None if shown_r is None else str(shown_r),
-                    )
-                )
-        return found
+        return self.compare(baseline, result, cutoff).differences
 
 
 def _invalid(why: str) -> Problem:

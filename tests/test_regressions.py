@@ -117,6 +117,31 @@ def test_demo_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Non
     assert "not an empty folder" in capsys.readouterr().err
 
 
+def test_demo_into_an_unusable_place(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "file").write_text("x")
+    assert main(["demo", "--dir", str(tmp_path / "file" / "demo")]) == 2
+    error = capsys.readouterr().err
+    assert "cannot write the demo to" in error
+    assert "internal error" not in error
+
+
+@pytest.mark.parametrize(
+    ("inside", "start"), [("1", "  uv run sql-leakcheck verify"), ("", "  sql-leakcheck verify")]
+)
+def test_demo_suggests_a_command_that_works(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    inside: str,
+    start: str,
+) -> None:
+    monkeypatch.delenv("UV_RUN_RECURSION_DEPTH", raising=False)
+    if inside:
+        monkeypatch.setenv("UV_RUN_RECURSION_DEPTH", inside)
+    assert main(["demo", "--dir", str(tmp_path / "demo")]) == 0
+    assert "\n" + start in capsys.readouterr().out
+
+
 def test_demo_fails_if_a_result_changes(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

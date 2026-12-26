@@ -22,6 +22,8 @@ from .models import (
 SCHEMA_VERSION = 1
 _MAX_PROBLEMS = 5
 _MAX_VALUE = 80
+_MAX_FEATURES = 10
+_MAX_WITNESSES = 100
 
 
 def _clean(value: str | None) -> str:
@@ -88,19 +90,51 @@ def _leak_lines(result: VerifyResult, config: Config) -> list[str]:
         before, after = _clean(difference.baseline), _clean(difference.changed)
         lines.append(f"  baseline: {before}    with {change}: {after}")
     lines += [f"  {line}" for line in _sources(found, config)]
-    affected = affected_examples(result)
-    parts = ", ".join(f"{_clean(name)}: {count}" for name, count in affected.items())
+    parts = _feature_counts(affected_examples(result))
     total = len({witness.difference.example for witness in result.witnesses})
     tested = _plural(result.coverage.examples_tested, "tested example")
     lines.append(f"  affected: {total} of {tested} ({parts})")
+    return lines + [f"  {line}" for line in _other_sources(result, found, config)]
+
+
+def _feature_counts(counts: dict[str, int]) -> str:
+    parts = [f"{_clean(name)}: {count}" for name, count in list(counts.items())[:_MAX_FEATURES]]
+    if len(counts) > _MAX_FEATURES:
+        parts.append(f"... and {len(counts) - _MAX_FEATURES} more")
+    return ", ".join(parts)
+
+
+def _other_sources(result: VerifyResult, shown: list[Witness], config: Config) -> list[str]:
+    """Leaks the first example does not explain, so that fixing it is not the end of the story."""
+    alone = [w for w in result.witnesses if w.change.kind is not ChangeKind.REMOVE_ALL]
+    named = {w.change.sources[0] for w in shown if w.change.kind is not ChangeKind.REMOVE_ALL}
+    lines = []
+    for name in config.timed:
+        mine = [w for w in alone if w.change.sources[0] == name]
+        if mine and name not in named:
+            lines.append(
+                f"also leaks: {name} (reproduced alone), known by {config.sources[name].clock} "
+                f"({_feature_counts(_count(mine))})"
+            )
+    explained = {w.place for w in alone} | {w.place for w in shown}
+    together = [w for w in result.witnesses if w.place not in explained]
+    if together and named:
+        lines.append(
+            "also leaks only when removing all configured sources together "
+            f"({_feature_counts(_count(together))})"
+        )
     return lines
 
 
 def affected_examples(result: VerifyResult) -> dict[str, int]:
     """How many examples each feature leaks into."""
+    return _count(result.witnesses)
+
+
+def _count(witnesses: list[Witness]) -> dict[str, int]:
     pairs = {
         (witness.difference.feature_order, witness.difference.feature, witness.difference.example)
-        for witness in result.witnesses
+        for witness in witnesses
     }
     counts = Counter((order, feature or "row disappears") for order, feature, _ in pairs)
     return {feature: counts[order, feature] for order, feature in sorted(counts)}
@@ -178,6 +212,19 @@ def _dump(data: dict[str, Any]) -> str:
     return json.dumps({"schema_version": SCHEMA_VERSION, "versions": versions(), **data}, indent=2)
 
 
+def _listed(witnesses: list[Witness]) -> list[Witness]:
+    """The first witnesses, always including one for each feature and change."""
+    first: dict[tuple[object, ...], int] = {}
+    for index, witness in enumerate(witnesses):
+        first.setdefault((witness.difference.feature_order, witness.change), index)
+    chosen = set(first.values())
+    for index in range(len(witnesses)):
+        if len(chosen) >= _MAX_WITNESSES:
+            break
+        chosen.add(index)
+    return [witnesses[index] for index in sorted(chosen)]
+
+
 def verify_json(result: VerifyResult, config: Config, query: str) -> str:
     cover = result.coverage
     return _dump(
@@ -198,8 +245,9 @@ def verify_json(result: VerifyResult, config: Config, query: str) -> str:
                     "sources": list(witness.change.sources),
                     "raised_column": witness.change.column,
                 }
-                for witness in result.witnesses
+                for witness in _listed(result.witnesses)
             ],
+            "witnesses_total": len(result.witnesses),
             "affected_examples": affected_examples(result),
             "not_checked": [
                 {"verdict": str(problem.verdict), "reason": problem.reason}

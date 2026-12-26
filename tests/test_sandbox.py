@@ -135,3 +135,12 @@ def test_missing_table_and_column(run: Check) -> None:
         LeakcheckError, match=r"'p' has no column 'nope'\. Its columns are: u, amount"
     ):
         run(SAFE, "  p: {event_time: nope, known_by: event_time}")
+
+
+def test_table_name_with_a_dot(run: Check) -> None:
+    tables = TABLES + 'CREATE TABLE "my.p" AS SELECT * FROM p;'
+    query = 'SELECT e.id, sum(x.amount) v FROM ex e LEFT JOIN "my.p" x ON x.u = e.u GROUP BY 1'
+    clock = "{available_time: seen, known_by: available_time}"
+    assert run(query, f"  '\"my.p\"': {clock}", sql=tables).exit_code == 1
+    with pytest.raises(LeakcheckError, match="If the dot is part of the table's name"):
+        run(query, f"  my.p: {clock}", sql=tables)

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from sql_leakcheck.config import find_config, load_config, parse_config
+from sql_leakcheck.config import TableName, find_config, load_config, parse_config
 from sql_leakcheck.models import LeakcheckError
 
 GOOD = """\
@@ -104,3 +104,12 @@ def test_file_errors(tmp_path: Path) -> None:
         load_config(tmp_path)
     (tmp_path / "bom.yml").write_bytes(b"\xef\xbb\xbf" + GOOD.encode())
     assert load_config(tmp_path / "bom.yml") == parse_config(GOOD)
+
+
+def test_table_names_with_dots_are_quoted() -> None:
+    assert TableName.parse('"daily.sales"').key == ("main", "daily.sales")
+    assert TableName.parse(' raw . "a ""b"".c" ').key == ("raw", 'a "b".c')
+    assert TableName.parse('raw.Odd "Name').key == ("raw", 'odd "name')
+    for bad in ('"open', '"a"b', "a.", ".a", "a..b", '""', '"a"."b"."c"', " "):
+        with pytest.raises(ValueError, match="not a table name"):
+            TableName.parse(bad)

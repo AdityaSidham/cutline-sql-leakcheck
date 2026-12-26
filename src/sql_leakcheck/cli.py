@@ -98,6 +98,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except LeakcheckError as error:
         message = str(error)
     except Exception as error:
+        if isinstance(error, RuntimeError) and str(error) == "Query interrupted":
+            print("interrupted", file=sys.stderr)  # DuckDB's own form of KeyboardInterrupt
+            return 130
         # Python would exit with 1 here, which means "leak" to anyone reading the exit code.
         if os.environ.get("SQL_LEAKCHECK_DEBUG"):
             traceback.print_exc()

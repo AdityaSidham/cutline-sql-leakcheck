@@ -25,10 +25,10 @@ You need [uv](https://docs.astral.sh/uv/). From a clone of this repository:
 uv run sql-leakcheck demo
 ```
 
-It runs five small queries through both checks: two missing or wrong bounds, one correct query, one bad fix, and one leak that changes which rows exist. To keep the files, add `--dir demo-files`. Then:
+It runs five small queries through both checks: two missing or wrong bounds, one correct query, one bad fix, and one leak that changes which rows exist. To keep the files, run `uv run sql-leakcheck demo --dir demo-files`. Then:
 
 ```console
-$ sql-leakcheck verify demo-files/queries/02_late_arrival.sql --db demo-files/demo.duckdb
+$ uv run sql-leakcheck verify demo-files/queries/02_late_arrival.sql --db demo-files/demo.duckdb
 LEAK EXPOSED  spend
   example 1, cutoff 2024-01-02 09:00:00
   baseline: 60.0    with later-known purchases rows removed: 10.0
@@ -42,13 +42,19 @@ Notes:
 ```
 
 ```console
-$ sql-leakcheck check demo-files/queries/02_late_arrival.sql
+$ uv run sql-leakcheck check demo-files/queries/02_late_arrival.sql
 demo-files/queries/02_late_arrival.sql:11:1: LEAK001  purchases r
   the join to purchases is bounded on event time, but this source is known by ingested_at. A row that happened before the cutoff and arrived after it is still used. Add to ON: AND r.seen <= e.predicted_at
   trace: r.seen -> purchases.ingested_at
 ```
 
 ## Set up your project
+
+Install the command once, from your clone of this repository. It then works in any folder without `uv run`:
+
+```bash
+uv tool install .
+```
 
 Put `leakcheck.yml` next to your queries, or in any folder above them:
 
@@ -71,6 +77,7 @@ tolerance: {absolute: 1e-9, relative: 1e-9}   # floats only
 
 - A row was knowable if its `known_by` time is **at or before** the cutoff.
 - `known_by` has no default. Choosing `event_time` assumes rows arrive instantly, and every report says so.
+- Write tables outside the main schema as `schema.table`. If a name contains a dot, quote it: `'"daily.sales"'`.
 - The cutoff and `known_by` columns must have the same type. A `DATE` is never compared with a `TIMESTAMP`.
 - Your query must return the example ID, at least one feature, and exactly one row per example.
 
@@ -82,7 +89,7 @@ tolerance: {absolute: 1e-9, relative: 1e-9}   # floats only
 | `1` | A leak: a reproduced one from `verify`, or `LEAK001` from `check` |
 | `2` | Not fully checked: missing or repeated rows, an unstable query, an unsupported query, bad input, or a crash |
 
-A leak wins over `2`. Add `--format json` for machine-readable output.
+A leak wins over `2`. Add `--format json` for machine-readable output. It lists about 100 changed values at most, with `witnesses_total` and `affected_examples` giving the full counts.
 
 ## How `verify` works
 
@@ -92,6 +99,8 @@ A leak wins over `2`. Add `--format json` for machine-readable output.
 4. With `raise_column`, it also lifts later-known values above the maximum. This exposes some leaks that hiding rows cannot, such as those behind `MAX()`.
 5. Every difference is run again before it is reported. A source is named only if changing it alone reproduces the difference.
 
+Float changes smaller than the `tolerance` do not count as leaks, but they are never silent. A note counts those that look like rounding. If one is larger than rounding usually causes, the result is `INCONCLUSIVE`, unless you set a larger tolerance than the default.
+
 By default it tests an even sample of up to 200 cutoffs. Use `--max-cutoffs all` to test every one.
 
 ## What `check` understands
@@ -99,6 +108,8 @@ By default it tests an even sample of up to 200 cutoffs. Use `--max-cutoffs all`
 It gives one verdict per join: `LEAK001`, `NO FINDING` or `NOT ANALYZED`.
 
 It handles `INNER` and `LEFT` joins from the examples table, directly or through one CTE that only selects and renames columns. A bound must be a plain `known_by <= cutoff` or `<` between the right two aliases. It does not analyze `OR` in a `WHERE`, `BETWEEN`, date arithmetic, windows, subqueries, nested CTEs, set operations or other join types. If the arrival time is used anywhere else, such as in a `FILTER` or `CASE`, the bound may be there, so it says `NOT ANALYZED` instead of guessing.
+
+The example ID must also reach the final result as a plain column at every step. Otherwise a later step may combine rows from several examples, such as an average per user, and pass one example's rows to an earlier one.
 
 `NO FINDING` covers that one join, not the whole query.
 
@@ -113,6 +124,8 @@ It handles `INNER` and `LEFT` joins from the examples table, directly or through
 - **`MIN()`:** a leak hidden behind a larger late value is missed. Values are only raised, never lowered.
 - **Row order:** the reversed run lowers the risk of an unstable query, but does not prove that ties are broken the same way every time. A query that picks the *middle* of three tied rows passes it.
 - **`check` can raise a false alarm** if a join is safe for a reason it cannot see, such as `p.snapshot_date = e.snapshot_date` on snapshots that always arrive in time. Run `verify` to settle it.
+- **Time zone:** queries run in UTC. If your pipeline uses another time zone, casting a `TIMESTAMPTZ` to a date can give a different day there.
+- **Database objects:** a query that uses macros or custom types saved in your database does not run. If a table is really a view that uses `now()`, that is not noticed.
 - **DuckDB SQL only.** The DuckDB and sqlglot versions are capped, because the checks depend on their details.
 
 ## Development

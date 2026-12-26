@@ -218,6 +218,47 @@ def test_a_crash_never_looks_like_a_leak(
     assert "Traceback" in capsys.readouterr().err
 
 
+def test_every_leaking_source_is_reported(project: Project) -> None:
+    project.config(P % "", Q, R)
+    two = "SELECT e.id, (SELECT sum(amount) FROM p WHERE p.u = e.u) a, (SELECT count(*) FROM r WHERE r.u = e.u) b FROM ex e"
+    out = project.run("verify", two)[1]
+    assert "source: p (reproduced alone), known by seen" in out
+    assert "also leaks: r (reproduced alone), known by seen (b: 1)" in out
+    both = BOTH.replace(
+        "SELECT e.id,", "SELECT e.id, (SELECT count(*) FROM r WHERE r.u = e.u) AS a,"
+    )
+    out = project.run("verify", both)[1]
+    assert "source: r (reproduced alone)" in out
+    assert "also leaks only when removing all configured sources together (v: " in out
+
+
+def test_json_stays_small(
+    tmp_path: Path, database: Callable[..., Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    tables = """
+    CREATE TABLE ex AS SELECT i AS id, i AS u, TIMESTAMP '2024-01-01' AS cut FROM range(5000) t(i);
+    CREATE TABLE p AS SELECT i AS u, 5.0 AS amount, TIMESTAMP '2024-01-02' AS made, TIMESTAMP '2024-01-02' AS seen FROM range(5000) t(i);
+    """
+    project = Project(tmp_path, database(tables), capsys)
+    project.config(P % "")
+    query = "SELECT e.id, sum(p.amount) a, max(p.amount) b FROM ex e LEFT JOIN p ON p.u = e.u GROUP BY 1"
+    data = json.loads(project.run("verify", query, "--format", "json")[1])
+    assert (len(data["witnesses"]), data["witnesses_total"]) == (100, 10000)
+    assert {w["feature"] for w in data["witnesses"]} == {"a", "b"}
+    assert data["affected_examples"] == {"a": 5000, "b": 5000}
+
+
+@pytest.mark.parametrize("message", ["Query interrupted", None])
+def test_ctrl_c_is_not_an_internal_error(
+    project: Project, monkeypatch: pytest.MonkeyPatch, message: str | None
+) -> None:
+    def interrupt(*_: object) -> None:
+        raise RuntimeError(message) if message else KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "verify", interrupt)
+    assert project.run("verify", SAFE) == (130, "", "interrupted\n")
+
+
 def test_control_characters_in_values_are_escaped(project: Project) -> None:
     query = LEAKY.replace(
         "coalesce(sum(p.amount), 0)", "chr(27) || '[31m' || chr(10) || sum(p.amount)"

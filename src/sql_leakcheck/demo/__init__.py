@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import tempfile
 from collections.abc import Callable
@@ -28,7 +29,15 @@ EXPECTED = {
 
 
 def write_demo(folder: Path) -> None:
-    """Copy the queries and config into an empty folder and build the database."""
+    """Copy the demo files into an empty folder and build the database."""
+    try:
+        _write(folder)
+    except (OSError, duckdb.Error) as error:
+        why = error.strerror if isinstance(error, OSError) and error.strerror else error
+        raise LeakcheckError(f"cannot write the demo to {folder}: {why}") from None
+
+
+def _write(folder: Path) -> None:
     if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
         raise LeakcheckError(f"{folder} already exists and is not an empty folder")
     source = files("sql_leakcheck") / "demo"
@@ -48,7 +57,10 @@ def run_demo(folder: Path | None, show: Callable[[str], None]) -> bool:
     matched = _run(folder, show)
     show(f"\nFiles are in {folder}. Try:")
     query, database = folder / "queries" / "02_late_arrival.sql", folder / DATABASE
-    show(f"  sql-leakcheck verify {shlex.quote(str(query))} --db {shlex.quote(str(database))}")
+    start = "uv run " if "UV_RUN_RECURSION_DEPTH" in os.environ else ""
+    show(
+        f"  {start}sql-leakcheck verify {shlex.quote(str(query))} --db {shlex.quote(str(database))}"
+    )
     return matched
 
 
