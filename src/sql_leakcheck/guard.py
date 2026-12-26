@@ -90,6 +90,8 @@ def inspect_query(connection: duckdb.DuckDBPyConnection, query: str, config: Con
     """Refuse unsafe queries, and report the declared tables and unstable parts of the rest."""
     if not query.strip():
         raise LeakcheckError("the query is empty")
+    if "\0" in query:
+        raise LeakcheckError("the query contains a NUL character, so it may not be a text file")
     parsed = _parse(connection, query)
     statements = parsed.get("statements", [])
     if len(statements) != 1:

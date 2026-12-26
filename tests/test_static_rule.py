@@ -379,6 +379,12 @@ def test_bad_queries(query: str) -> None:
         run(query)
 
 
+def test_parsers_that_disagree_are_not_a_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sql_leakcheck.static_rule._Checker.run", lambda _: CheckResult([]))
+    with pytest.raises(LeakcheckError, match="parsers disagree about p"):
+        run(Q.format(on="", rest=""))
+
+
 # Generated queries, judged by the static rule and then actually run by the verifier.
 
 

@@ -63,14 +63,21 @@ class _Joined:
 def check(query: str, config: Config) -> CheckResult:
     """Give one verdict for every use of a time-based source."""
     with duckdb.connect(config={"threads": "1"}) as connection:
-        inspect_query(connection, query, config)
+        facts = inspect_query(connection, query, config)
     try:
-        return _Checker(query, config).run()
+        result = _Checker(query, config).run()
     except (SqlglotError, RecursionError) as error:
         first = (str(error) or type(error).__name__).splitlines()[0]
         raise LeakcheckError(
             f"the static rule cannot parse this query ({first}). Run 'verify' instead"
         ) from None
+    used = {name for name in config.timed if TableName.parse(name).key in facts.tables}
+    missed = sorted(used - {join.source for join in result.joins})
+    if missed:  # DuckDB sees a table that sqlglot does not, so silence would be a false pass
+        raise LeakcheckError(
+            f"the two SQL parsers disagree about {', '.join(missed)}. Run 'verify' instead"
+        )
+    return result
 
 
 class _Checker:
