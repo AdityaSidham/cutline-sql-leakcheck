@@ -3,7 +3,7 @@ from conftest import JOIN, SAFE, TABLES, Check, P, R, S, T, seen
 
 from sql_leakcheck.config import TableName
 from sql_leakcheck.lineage import key_use
-from sql_leakcheck.models import LeakcheckError, VerifyVerdict
+from sql_leakcheck.models import ChangeKind, LeakcheckError, VerifyVerdict
 
 RAISED = P % ", raise_column: amount"
 MAX = JOIN.format(value="max(p.amount)", bound="")
@@ -23,15 +23,53 @@ def test_max_leak_needs_a_raise(run: Check) -> None:
     result = run(MAX, P % "", sql=hidden())
     assert result.verdict is VerifyVerdict.NO_LEAK_EXPOSED
     assert (
-        "Value-raising skipped: no raise_column configured, so leaks hidden by MAX() were not tested."
-        in result.notes
+        "Value changes skipped: no raise_column configured, so leaks hidden by MAX() or MIN() "
+        "were not tested." in result.notes
     )
     result = run(MAX, RAISED, sql=hidden())
     assert result.verdict is VerifyVerdict.LEAK_EXPOSED
     [witness] = result.witnesses
     assert (witness.difference.baseline, witness.difference.changed) == ("10.0", "21.0")
     assert witness.change.describe() == "later-known p.amount values raised above the maximum"
+    assert result.coverage.kinds_of_change == 3
+
+
+@pytest.mark.parametrize(
+    ("kind", "old", "changed"),
+    [
+        ("DOUBLE", "5", "-1.0"),
+        ("TINYINT", "-127", "-128"),
+        ("DECIMAL(5, 2)", "-999.98", "-999.99"),
+        ("UTINYINT", "5", "0"),
+    ],
+)
+def test_min_leak_needs_a_lower_value(run: Check, kind: str, old: str, changed: str) -> None:
+    query = JOIN.format(value="min(p.amount)", bound="")
+    sql = hidden(kind, old=old, late="10")
+    assert run(query, P % "", sql=sql).verdict is VerifyVerdict.NO_LEAK_EXPOSED
+    result = run(query, RAISED, sql=sql)
+    assert result.verdict is VerifyVerdict.LEAK_EXPOSED
+    [witness] = result.witnesses
+    assert witness.change.kind is ChangeKind.LOWER
+    assert witness.difference.changed == changed
+
+
+def test_correct_min_survives_a_lower_value(run: Check) -> None:
+    query = JOIN.format(value="min(p.amount)", bound="AND p.seen <= e.cut")
+    assert (
+        run(query, RAISED, sql=hidden(old="5", late="10")).verdict is VerifyVerdict.NO_LEAK_EXPOSED
+    )
+
+
+def test_unsigned_minimum_is_reported_and_other_experiments_continue(run: Check) -> None:
+    query = JOIN.format(value="min(p.amount)", bound="AND p.seen <= e.cut")
+    result = run(query, RAISED, sql=hidden("UTINYINT", old="0", late="10"))
+    assert result.verdict is VerifyVerdict.NO_LEAK_EXPOSED
     assert result.coverage.kinds_of_change == 2
+    assert result.notes == [
+        "Assumed knowable at the cutoff: ex columns u. A label among them would not be detected.",
+        "Lowering p.amount skipped: no finite UTINYINT value below its minimum could be stored.",
+    ]
 
 
 def test_correct_max_survives_a_raise(run: Check) -> None:
@@ -82,19 +120,19 @@ def test_nulls_after_the_cutoff_stay_null(run: Check) -> None:
     result = run(query, RAISED, sql=hidden(late="NULL"))
     assert result.verdict is VerifyVerdict.NO_LEAK_EXPOSED  # raising it would have counted it
     assert "1 later-known NULL value(s) in p.amount were left unchanged." in result.notes
-    assert "p.amount had no later-known values to raise at any tested cutoff." in result.notes
+    assert "p.amount had no later-known values to change at any tested cutoff." in result.notes
 
 
 def test_all_null_column(run: Check) -> None:
     result = run(MAX, RAISED, sql=hidden(old="NULL", late="NULL"))
-    assert "p.amount has no values, so none could be raised." in result.notes
+    assert "p.amount has no values to raise or lower." in result.notes
 
 
 def test_only_some_sources_configured(run: Check) -> None:
     query = "SELECT id, (SELECT count(*) FROM r) + (SELECT count(*) FROM p) AS v FROM ex"
     result = run(query, RAISED, R)
     assert any(
-        note.startswith("Value-raising skipped for r: no raise_column") for note in result.notes
+        note.startswith("Value changes skipped for r: no raise_column") for note in result.notes
     )
 
 
@@ -197,7 +235,7 @@ def test_key_refusal_reaches_the_result_and_removal_still_runs(run: Check) -> No
     )
     result = run(query, RAISED)
     assert result.verdict is VerifyVerdict.INCONCLUSIVE
-    assert "raising p.amount was not tested: it is compared" in result.problems[0].reason
+    assert "changing p.amount was not tested: it is compared" in result.problems[0].reason
     assert result.coverage.experiments == 2
     leaky = run(MAX.replace("p.u = e.u", "p.u = e.u OR p.amount = e.u"), RAISED)
     assert leaky.exit_code == 1
@@ -218,4 +256,4 @@ def test_a_row_known_exactly_at_the_cutoff_is_never_raised(run: Check) -> None:
     query = JOIN.format(value="coalesce(max(p.amount), 0)", bound="AND p.seen <= e.cut")
     result = run(query, P % ", raise_column: amount", sql=exact)
     assert result.verdict is VerifyVerdict.NO_LEAK_EXPOSED
-    assert result.coverage.kinds_of_change == 2
+    assert result.coverage.kinds_of_change == 3

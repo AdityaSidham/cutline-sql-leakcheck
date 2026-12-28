@@ -17,7 +17,7 @@ Monday is before Tuesday, so the purchase is counted. On Tuesday nobody could ha
 sql-leakcheck checks for this in two ways:
 
 - **`verify`** runs your query on a DuckDB file, hides the rows that arrived after each cutoff, and shows which example changed. It needs data.
-- **`check`** reads only the SQL and flags joins with no bound on arrival time. It needs no data.
+- **`check`** reads the SQL for joins, windows and aggregates that can use later-known rows. It needs no data.
 
 ## Try it
 
@@ -47,7 +47,7 @@ LEAK EXPOSED  spend
   tested: 1 of 1 cutoff x 1 change
 Notes:
   - Assumed knowable at the cutoff: training_examples columns user_id. A label among them would not be detected.
-  - Value-raising skipped: no raise_column configured, so leaks hidden by MAX() were not tested.
+  - Value changes skipped: no raise_column configured, so leaks hidden by MAX() or MIN() were not tested.
   - Floats match within 1e-09 absolute or 1e-09 relative.
 ```
 
@@ -104,9 +104,9 @@ A leak wins over `2`. Add `--format json` for machine-readable output. It lists 
 ## How `verify` works
 
 1. It opens your database read-only and turns off file, network and extension access.
-2. It runs the query, then runs it again, then with the source rows in reverse order. If the results differ, the query is `INCONCLUSIVE`, and so are queries using `random()` or `now()`.
+2. It runs the query, then runs it again, then with the source rows reversed and in two repeatable shuffled orders. If the results differ, the query is `INCONCLUSIVE`, and so are queries using `random()` or `now()`.
 3. For each distinct cutoff, it hides the rows known only after it, one source at a time and then all together. Only the examples **with that cutoff** are compared.
-4. With `raise_column`, it also lifts later-known values above the maximum. This exposes some leaks that hiding rows cannot, such as those behind `MAX()`.
+4. With `raise_column`, it also raises later-known values above the maximum and lowers them below the minimum in separate runs. This can expose leaks hidden by `MAX()` or `MIN()`.
 5. Every difference is run again before it is reported. A source is named only if changing it alone reproduces the difference.
 
 Float changes smaller than the `tolerance` do not count as leaks, but they are never silent. A note counts those that look like rounding. If one is larger than rounding usually causes, the result is `INCONCLUSIVE`, unless you set a larger tolerance than the default.
@@ -115,13 +115,34 @@ By default it tests an even sample of up to 200 cutoffs. Use `--max-cutoffs all`
 
 ## What `check` understands
 
-It gives one verdict per join: `LEAK001`, `NO FINDING` or `NOT ANALYZED`.
+| Rule | What it flags | How to fix it |
+| --- | --- | --- |
+| `LEAK001` | A join or scalar subquery can admit rows after the cutoff. Event time and inclusive date casts can admit late arrivals. | Limit the source's `known_by` time inside the join or subquery. |
+| `LEAK002` | A window can read or rank later-known rows. For example, `LAG` with newest arrivals first can read from the future. | Bound the input by arrival time and partition by the complete example ID. |
+| `LEAK003` | A feature was aggregated before the input rows were bounded by an example's cutoff. | Join and bound the input rows for each example, then aggregate. |
 
-It handles `INNER` and `LEFT` joins from the examples table, directly or through one CTE that only selects and renames columns. A bound must be a plain `known_by <= cutoff` or `<` between the right two aliases. It does not analyze `OR` in a `WHERE`, `BETWEEN`, date arithmetic, windows, subqueries, nested CTEs, set operations or other join types. If the arrival time is used anywhere else, such as in a `FILTER` or `CASE`, the bound may be there, so it says `NOT ANALYZED` instead of guessing.
+The checker recognizes inner and left joins, ASOF inequalities, chains of CTEs that select and rename columns, and separate feature CTEs joined on the complete example ID. It also handles simple scalar aggregates and latest-row subqueries, supported top-level `UNION ALL` branches, and windows whose arrival order or per-example input can be traced. Direct time bounds, relative `BETWEEN` ranges, integer interval offsets, and common truncations are supported.
 
-The example ID must also reach the final result as a plain column at every step. Otherwise a later step may combine rows from several examples, such as an average per user, and pass one example's rows to an earlier one.
+The example ID must stay traceable. Dynamic offsets, unresolved window frames, and conditions whose effect on arrival time is unclear can produce `NOT ANALYZED`. `NO FINDING` covers the use of the source named in the report.
 
-`NO FINDING` covers that one join, not the whole query.
+### Check a folder
+
+```bash
+uv run sql-leakcheck check features/
+```
+
+Directory checks recurse into subfolders, report errors per file, and print a summary. A finding sets exit code `1`. With zero findings, incomplete checks set exit code `2`. Use `--format json` for per-file results and summary counts.
+
+### Waive a finding
+
+Place a comment on the reported line or the line above it. Each waiver applies once and needs a reason.
+
+```sql
+-- leakcheck: ignore LEAK001 reason="The upstream snapshot is frozen at prediction time"
+LEFT JOIN snapshots s ON s.customer_id = e.customer_id
+```
+
+Reports include waived findings with their reasons and list unused waivers. `verify` ignores waivers and still tests the query on rows.
 
 ## Limits
 
@@ -131,8 +152,8 @@ The example ID must also reach the final result as a plain column at every step.
 - **Labels:** leave them out of the examples table. A label used as a feature is not detected. Each report lists the examples columns it assumed were knowable.
 - **Overwritten rows:** a table that is updated in place cannot show what it held at an earlier cutoff. Use append-only sources.
 - **Leaks between examples**, such as an average over all examples, are not detected, because the examples table is never changed.
-- **`MIN()`:** a leak hidden behind a larger late value is missed. Values are only raised, never lowered.
-- **Row order:** the reversed run lowers the risk of an unstable query, but does not prove that ties are broken the same way every time. A query that picks the *middle* of three tied rows passes it.
+- **Numeric extrema:** testing `MIN()` and `MAX()` requires a configured `raise_column` and replacement values within the column's type.
+- **Row order:** the stability check tries a fixed set of row orders, so it can still miss unstable ties.
 - **`check` can raise a false alarm** if a join is safe for a reason it cannot see, such as `p.snapshot_date = e.snapshot_date` on snapshots that always arrive in time. Run `verify` to settle it.
 - **Time zone:** queries run in UTC. If your pipeline uses another time zone, casting a `TIMESTAMPTZ` to a date can give a different day there.
 - **Database objects:** a query that uses macros or custom types saved in your database does not run. If a table is really a view that uses `now()`, that is not noticed.
@@ -143,9 +164,10 @@ The example ID must also reach the final result as a plain column at every step.
 ```bash
 uv sync
 uv run pytest -n auto
+uv run python tests/answer_key.py
 uv run ruff check && uv run mypy
 ```
 
-The tests include random databases with planted leaks, where the named examples must match the truth exactly, and generated queries where the static verdict must agree with a real run.
+The 60-query DuckDB answer key reports development and evaluation scores separately. CI requires at least 45 correct static decisions, zero wrong answers, and verifier agreement with every label. These authored fixtures measure coverage of selected query shapes. The tests also include generated queries and random databases with planted leaks.
 
 Next steps are in [docs/ROADMAP.md](docs/ROADMAP.md). MIT licence.

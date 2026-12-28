@@ -1,24 +1,16 @@
 # Roadmap
 
-v0.1 does two things: reproduce a leak on real rows, and flag a join with no bound on arrival time. Everything below was left out on purpose.
-
 ## Next
 
-| Item | What it needs first |
-|---|---|
-| Lower values as well as raising them | Exposes leaks hidden behind `MIN()`. Same safeguards as raising |
-| More shuffled orders in the stability check | Catches ties that forward and reversed runs both miss |
-| `BETWEEN` and date arithmetic in `check` | Rules for which intervals still end at or before the cutoff |
-| Window rules | See the note on `LAG` below |
-| Waivers | An inline comment with a reason, listed in every report |
-| SARIF output and a GitHub Action | Stable rule IDs and JSON schema |
+- SARIF output and a GitHub Action.
+- Evaluate the checker on SQL from real feature-engineering projects.
 
 ## Later
 
 - **Automatic fixes.** A fix must be shown to remove the leak *and* keep every example that has no history. Moving a bound into `WHERE` fails the second test.
 - **Other dialects.** The verifier runs DuckDB, so a query for another engine would need a trustworthy translation.
 - **dbt projects.**
-- **Leaks between examples.** These need changes to the examples table, which v0.1 never touches.
+- **Leaks between examples.** These need changes to the examples table, which the verifier never changes.
 
 ## Notes for whoever builds these
 

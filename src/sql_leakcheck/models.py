@@ -32,6 +32,7 @@ class ChangeKind(StrEnum):
     REMOVE = "remove"
     REMOVE_ALL = "remove_all"
     RAISE = "raise"
+    LOWER = "lower"
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,8 @@ class Change:
     def describe(self) -> str:
         if self.kind is ChangeKind.RAISE:
             return f"later-known {self.sources[0]}.{self.column} values raised above the maximum"
+        if self.kind is ChangeKind.LOWER:
+            return f"later-known {self.sources[0]}.{self.column} values lowered below the minimum"
         if self.kind is ChangeKind.REMOVE:
             return f"later-known {self.sources[0]} rows removed"
         return "later-known rows removed from all sources"
@@ -114,8 +117,21 @@ class VerifyResult:
 
 class CheckVerdict(StrEnum):
     LEAK001 = "LEAK001"
+    LEAK002 = "LEAK002"
+    LEAK003 = "LEAK003"
     NO_FINDING = "NO FINDING"
     NOT_ANALYZED = "NOT ANALYZED"
+
+    @property
+    def is_leak(self) -> bool:
+        return self in {self.LEAK001, self.LEAK002, self.LEAK003}
+
+
+@dataclass(frozen=True)
+class Waiver:
+    rule: CheckVerdict
+    line: int
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -130,15 +146,27 @@ class JoinResult:
     message: str
     trace: tuple[str, ...] = ()
     note: str | None = None
+    waiver: Waiver | None = None
 
 
 @dataclass
 class CheckResult:
     joins: list[JoinResult]
+    unused_waivers: list[Waiver] = field(default_factory=list)
 
     @property
     def exit_code(self) -> int:
-        verdicts = {join.verdict for join in self.joins}
-        if CheckVerdict.LEAK001 in verdicts:
+        verdicts = {join.verdict for join in self.joins if join.waiver is None}
+        if any(verdict.is_leak for verdict in verdicts):
             return EXIT_LEAK
         return EXIT_NOT_CHECKED if CheckVerdict.NOT_ANALYZED in verdicts else EXIT_OK
+
+
+@dataclass(frozen=True)
+class FileCheck:
+    query: str
+    result: CheckResult | str
+
+    @property
+    def exit_code(self) -> int:
+        return EXIT_NOT_CHECKED if isinstance(self.result, str) else self.result.exit_code

@@ -63,11 +63,25 @@ def verdicts(query: str) -> list[tuple[str, CheckVerdict]]:
         (" AND (p.seen <= e.cut) = false", SKIP),
         (" AND (p.seen <= e.cut OR p.amount > 5)", SKIP),
         (" OR p.seen <= e.cut", SKIP),
+        (" AND p.seen BETWEEN e.cut - INTERVAL 30 DAY AND e.cut", OK),
+        (" AND p.seen BETWEEN e.cut AND e.cut + INTERVAL 1 DAY", LEAK),
+        (" AND p.seen::DATE <= e.cut::DATE", LEAK),
+        (" AND p.seen::DATE < e.cut::DATE", OK),
+        (" AND CAST(e.cut AS DATE) > CAST(p.seen AS DATE)", OK),
+        (" AND p.seen <= date_trunc('month', e.cut)", OK),
+        (" AND p.seen <= e.cut - INTERVAL 1 DAY", OK),
+        (" AND e.cut - INTERVAL '2 days' >= p.seen", OK),
+        (" AND p.seen <= e.cut + INTERVAL 1 DAY", LEAK),
+        (" AND p.seen - INTERVAL 1 DAY <= e.cut", LEAK),
+        (" AND p.seen <= e.cut - INTERVAL '-1 day'", LEAK),
+        (" AND p.seen::DATE <= e.cut::DATE AND p.seen <= e.cut", OK),
+        # Bounds whose behavior depends on an expression or an unsupported interval
+        (" AND p.seen <= e.cut - e.offset_interval", SKIP),
+        (" AND p.seen <= e.cut - INTERVAL '-1 day 2 hours'", SKIP),
+        (" AND p.seen <= e.cut - INTERVAL (0.5) DAY", SKIP),
+        (" AND p.seen BETWEEN e.cut + INTERVAL 2 DAY AND e.cut + INTERVAL 1 DAY", SKIP),
+        (" AND p.seen::DATE <= e.cut::DATE AND p.seen <= e.cut - e.offset_interval", SKIP),
         # Deferred or not understood
-        (" AND p.seen BETWEEN e.cut - INTERVAL 30 DAY AND e.cut", SKIP),
-        (" AND p.seen BETWEEN e.cut AND e.cut + INTERVAL 1 DAY", SKIP),
-        (" AND p.seen::DATE <= e.cut::DATE", SKIP),
-        (" AND p.seen <= e.cut + INTERVAL 1 DAY", SKIP),
         (" AND p.seen <= now()", SKIP),
         (" AND p.seen <= TIMESTAMP '2024-01-01'", SKIP),
         (" AND p.seen <= (SELECT max(x.cut) FROM ex x)", SKIP),
@@ -95,6 +109,8 @@ def test_on_conditions(on: str, verdict: CheckVerdict) -> None:
         (" WHERE e.u > 0", LEAK),
         (" WHERE month(e.cut) = 1", LEAK),
         (" WHERE p.made <= e.cut", LEAK),
+        (" WHERE p.seen::DATE <= e.cut::DATE", LEAK),
+        (" WHERE p.seen BETWEEN e.cut - INTERVAL 30 DAY AND e.cut", OK),
         (" WHERE p.seen <= e.cut OR p.seen IS NULL", SKIP),
         (" WHERE e.u = 1 OR e.u = 2", SKIP),
         (" WHERE (e.u = 1 OR e.u = 2) AND p.seen <= e.cut", SKIP),
@@ -130,7 +146,6 @@ def test_left_join_bound_in_where_gets_a_note() -> None:
         "NATURAL JOIN p",
         "SEMI JOIN p ON p.u = e.u AND p.seen <= e.cut",
         "ANTI JOIN p ON p.u = e.u AND p.seen <= e.cut",
-        "ASOF JOIN p ON p.u = e.u AND e.cut >= p.seen",
         "POSITIONAL JOIN p",
         "JOIN LATERAL (SELECT * FROM p WHERE p.seen <= e.cut) p ON true",
         "LEFT JOIN p ON p.u = e.u AND p.seen <= e.cut RIGHT JOIN s ON s.u = e.u",
@@ -213,12 +228,12 @@ def test_one_cte(cte: str, on: str, verdict: CheckVerdict) -> None:
     assert run(CTE.format(cte=cte, on=on)).joins[0].verdict is verdict
 
 
-def test_two_ctes_deep_is_not_analyzed() -> None:
+def test_bound_is_traced_through_two_ctes() -> None:
     query = (
         "WITH a AS (SELECT * FROM p), b AS (SELECT * FROM a) "
         "SELECT e.id FROM ex e LEFT JOIN b ON b.u = e.u AND b.seen <= e.cut"
     )
-    assert "more than one CTE deep" in only(query).message
+    assert only(query).verdict is OK
 
 
 def test_cte_column_list_and_unused_cte() -> None:

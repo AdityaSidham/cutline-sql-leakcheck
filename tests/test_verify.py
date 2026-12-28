@@ -180,13 +180,14 @@ def test_stable_queries_are_tested(run: Check, name: str) -> None:
     assert run(STABLE[name], P % "", sql=TIES).verdict is VerifyVerdict.NO_LEAK_EXPOSED
 
 
-def test_known_gap_middle_of_a_tie_passes_the_reverse_check(run: Check) -> None:
-    """Documented in the README: reversing rows cannot reveal every tie."""
+def test_shuffles_expose_an_unstable_middle_of_three_tied_rows(run: Check) -> None:
     query = (
         f"SELECT u AS id, max(amount) AS v FROM (SELECT * FROM {KNOWN} QUALIFY row_number() OVER "
         "(PARTITION BY u ORDER BY seen) = least(2, count(*) OVER (PARTITION BY u))) GROUP BY u"
     )
-    assert run(query, P % "", sql=TIES).verdict is VerifyVerdict.NO_LEAK_EXPOSED
+    result = run(query, P % "", sql=TIES)
+    assert result.verdict is VerifyVerdict.INCONCLUSIVE
+    assert "shuffled" in result.problems[0].reason
 
 
 # Several sources

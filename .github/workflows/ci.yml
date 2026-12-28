@@ -28,6 +28,8 @@ jobs:
       - run: uv run ruff format --check
       - run: uv run mypy
       - run: uv run pytest -n auto
+      - name: Score the DuckDB answer key
+        run: uv run python tests/answer_key.py
 
       - name: Build the wheel and run the demo from a clean environment
         run: |

@@ -10,12 +10,17 @@ from typing import Any
 from . import __version__
 from .config import Config
 from .models import (
+    EXIT_LEAK,
+    EXIT_NOT_CHECKED,
+    EXIT_OK,
     ChangeKind,
     CheckResult,
     CheckVerdict,
+    FileCheck,
     Problem,
     VerifyResult,
     VerifyVerdict,
+    Waiver,
     Witness,
 )
 
@@ -45,13 +50,8 @@ def _at_first_place(result: VerifyResult) -> list[Witness]:
     """Every change that produced the first witness's difference, single sources first."""
     first = result.witnesses[0]
     same = [witness for witness in result.witnesses if witness.place == first.place]
-    return sorted(same, key=lambda witness: list(ChangeKind).index(_rank(witness)))
-
-
-def _rank(witness: Witness) -> ChangeKind:
-    """Order: removing one source, then raising a value, then removing everything."""
-    swap = {ChangeKind.RAISE: ChangeKind.REMOVE_ALL, ChangeKind.REMOVE_ALL: ChangeKind.RAISE}
-    return swap.get(witness.change.kind, witness.change.kind)
+    order = (ChangeKind.REMOVE, ChangeKind.RAISE, ChangeKind.LOWER, ChangeKind.REMOVE_ALL)
+    return sorted(same, key=lambda witness: order.index(witness.change.kind))
 
 
 def _sources(found: list[Witness], config: Config) -> list[str]:
@@ -243,7 +243,14 @@ def verify_json(result: VerifyResult, config: Config, query: str) -> str:
                     "changed": witness.difference.changed,
                     "change": str(witness.change.kind),
                     "sources": list(witness.change.sources),
-                    "raised_column": witness.change.column,
+                    "raised_column": (
+                        witness.change.column if witness.change.kind is ChangeKind.RAISE else None
+                    ),
+                    **(
+                        {"lowered_column": witness.change.column}
+                        if witness.change.kind is ChangeKind.LOWER
+                        else {}
+                    ),
                 }
                 for witness in _listed(result.witnesses)
             ],
@@ -273,45 +280,99 @@ def verify_json(result: VerifyResult, config: Config, query: str) -> str:
 
 
 def check_text(result: CheckResult, query: str) -> str:
-    if not result.joins:
-        return "No time-based source is used, so there was nothing to check."
     lines = []
+    if not result.joins:
+        lines.append("No time-based source is used, so there was nothing to check.")
     for join in result.joins:
         name = (
             join.source if join.alias == join.source.casefold() else f"{join.source} {join.alias}"
         )
-        lines.append(f"{query}:{join.line}:{join.column}: {join.verdict}  {name}")
+        verdict = f"WAIVED {join.verdict}" if join.waiver else join.verdict
+        lines.append(f"{query}:{join.line}:{join.column}: {verdict}  {name}")
         lines.append(f"  {_wrap_free(join.message)}")
         if join.trace:
             lines.append(f"  trace: {' -> '.join(join.trace)}")
         if join.note:
             lines.append(f"  note: {join.note}")
+        if join.waiver:
+            lines.append(f"  waiver on line {join.waiver.line}: {_wrap_free(join.waiver.reason)}")
+    for waiver in result.unused_waivers:
+        reason = _wrap_free(waiver.reason) or "missing or empty reason"
+        lines.append(f"{query}:{waiver.line}: Unused waiver for {waiver.rule} ({reason})")
     if any(join.verdict is CheckVerdict.NOT_ANALYZED for join in result.joins):
         lines.append("NOT ANALYZED is not a pass. Run 'sql-leakcheck verify' to test the query.")
     return "\n".join(lines)
 
 
+def _waiver_payload(waiver: Waiver) -> dict[str, Any]:
+    return {"rule": str(waiver.rule), "line": waiver.line, "reason": waiver.reason}
+
+
+def _check_payload(result: CheckResult, query: str) -> dict[str, Any]:
+    return {
+        "query": query,
+        "exit_code": result.exit_code,
+        "joins": [
+            {
+                "verdict": str(join.verdict),
+                "source": join.source,
+                "alias": join.alias,
+                "line": join.line,
+                "column": join.column,
+                "message": join.message,
+                "trace": list(join.trace),
+                "note": join.note,
+                **({"waiver": _waiver_payload(join.waiver)} if join.waiver else {}),
+            }
+            for join in result.joins
+        ],
+        "unused_waivers": [_waiver_payload(waiver) for waiver in result.unused_waivers],
+    }
+
+
 def check_json(result: CheckResult, query: str) -> str:
-    return _dump(
-        {
-            "command": "check",
-            "query": query,
-            "exit_code": result.exit_code,
-            "joins": [
-                {
-                    "verdict": str(join.verdict),
-                    "source": join.source,
-                    "alias": join.alias,
-                    "line": join.line,
-                    "column": join.column,
-                    "message": join.message,
-                    "trace": list(join.trace),
-                    "note": join.note,
-                }
-                for join in result.joins
-            ],
-        }
+    return _dump({"command": "check", **_check_payload(result, query)})
+
+
+def check_directory(files: list[FileCheck], directory: str, as_json: bool) -> tuple[str, int]:
+    counts = Counter(file.exit_code for file in files)
+    summary = {
+        "total": len(files),
+        "with_findings": counts[EXIT_LEAK],
+        "not_fully_checked": counts[EXIT_NOT_CHECKED],
+        "without_findings": counts[EXIT_OK],
+    }
+    exit_code = next(code for code in (EXIT_LEAK, EXIT_NOT_CHECKED, EXIT_OK) if counts[code])
+    if as_json:
+        return _dump(
+            {
+                "command": "check",
+                "directory": directory,
+                "exit_code": exit_code,
+                "summary": summary,
+                "files": [
+                    {"query": file.query, "error": file.result, "exit_code": file.exit_code}
+                    if isinstance(file.result, str)
+                    else _check_payload(file.result, file.query)
+                    for file in files
+                ],
+            }
+        ), exit_code
+    output = []
+    for file in files:
+        output.append(f"=== {file.query}")
+        output.append(
+            f"error: {_wrap_free(file.result)}"
+            if isinstance(file.result, str)
+            else check_text(file.result, file.query)
+        )
+        output.append("")
+    output.append(
+        f"{summary['total']} files: {summary['with_findings']} with findings, "
+        f"{summary['not_fully_checked']} not fully checked, "
+        f"{summary['without_findings']} without findings"
     )
+    return "\n".join(output), exit_code
 
 
 def error_json(message: str) -> str:

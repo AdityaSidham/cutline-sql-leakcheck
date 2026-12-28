@@ -12,8 +12,16 @@ from pathlib import Path
 from . import __version__
 from .config import Config, find_config, load_config, read_text
 from .demo import run_demo
-from .models import EXIT_NOT_CHECKED, EXIT_OK, LeakcheckError
-from .report import check_json, check_text, error_json, verify_json, verify_text, versions
+from .models import EXIT_NOT_CHECKED, EXIT_OK, CheckResult, FileCheck, LeakcheckError
+from .report import (
+    check_directory,
+    check_json,
+    check_text,
+    error_json,
+    verify_json,
+    verify_text,
+    versions,
+)
 from .static_rule import check
 from .verify import DEFAULT_MAX_CUTOFFS, verify
 
@@ -38,7 +46,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     shared = argparse.ArgumentParser(add_help=False)
-    shared.add_argument("query", type=Path, help="file with one SELECT statement")
+    shared.add_argument("query", type=Path, help="SQL file, or a directory for check")
     shared.add_argument("--config", type=Path, help="default: leakcheck.yml near the query")
     shared.add_argument("--format", choices=("text", "json"), default="text")
 
@@ -59,14 +67,35 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _check_file(path: Path, config_path: Path | None) -> CheckResult:
+    query = read_text(path, "query file")
+    return check(query, load_config(config_path or find_config(path)))
+
+
 def _run(arguments: argparse.Namespace) -> tuple[str, int]:
-    query = read_text(arguments.query, "query file")
-    config: Config = load_config(arguments.config or find_config(arguments.query))
     name = str(arguments.query)
     as_json = arguments.format == "json"
     if arguments.command == "check":
-        checked = check(query, config)
+        if arguments.query.is_dir():
+            paths = sorted(
+                path
+                for path in arguments.query.rglob("*")
+                if path.suffix.casefold() == ".sql" and path.is_file()
+            )
+            if not paths:
+                raise LeakcheckError(f"no .sql files found in {arguments.query}")
+            files = []
+            for path in paths:
+                try:
+                    result: CheckResult | str = _check_file(path, arguments.config)
+                except LeakcheckError as error:
+                    result = str(error)
+                files.append(FileCheck(str(path), result))
+            return check_directory(files, name, as_json)
+        checked = _check_file(arguments.query, arguments.config)
         return (check_json if as_json else check_text)(checked, name), checked.exit_code
+    query = read_text(arguments.query, "query file")
+    config: Config = load_config(arguments.config or find_config(arguments.query))
     tested = verify(query, arguments.db, config, arguments.max_cutoffs)
     output = verify_json(tested, config, name) if as_json else verify_text(tested, config)
     return output, tested.exit_code

@@ -60,8 +60,78 @@ def test_leak_report(project: Project) -> None:
         "  affected: 3 of 3 tested examples (v: 3)\n"
         "  tested: 2 of 2 cutoffs x 1 change\n"
     )
-    assert "Value-raising skipped: no raise_column configured, so leaks hidden by MAX()" in out
+    assert (
+        "Value changes skipped: no raise_column configured, so leaks hidden by MAX() or MIN()"
+        in out
+    )
     assert "Floats match within 1e-09 absolute or 1e-09 relative." in out
+
+
+def test_lowered_values_are_reported(project: Project, database: Callable[..., Path]) -> None:
+    project.database = database("""
+        CREATE TABLE ex AS SELECT 1 AS id, 1 AS u, TIMESTAMP '2024-01-02' AS cut;
+        CREATE TABLE p AS SELECT * FROM (VALUES
+          (1, 5, TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-01'),
+          (1, 10, TIMESTAMP '2024-01-03', TIMESTAMP '2024-01-03')
+        ) v(u, amount, made, seen);
+        """)
+    project.config(P % ", raise_column: amount")
+    query = JOIN.format(value="min(p.amount)", bound="")
+    code, out, err = project.run("verify", query)
+    assert (code, err) == (1, "")
+    assert "with later-known p.amount values lowered below the minimum" in out
+
+    code, out, err = project.run("verify", query, "--format", "json")
+    assert (code, err) == (1, "")
+    [witness] = json.loads(out)["witnesses"]
+    assert (witness["change"], witness["lowered_column"], witness["raised_column"]) == (
+        "lower",
+        "amount",
+        None,
+    )
+
+
+def test_check_waiver_output_and_verify_independence(project: Project) -> None:
+    query = LEAKY.replace(
+        "LEFT JOIN", '\n-- leakcheck: ignore LEAK001 reason="Frozen snapshot"\nLEFT JOIN'
+    )
+    code, out, err = project.run("check", query)
+    assert (code, err) == (0, "")
+    assert "WAIVED LEAK001" in out
+    assert "Frozen snapshot" in out
+    code, out, err = project.run("check", query, "--format", "json")
+    assert (code, err) == (0, "")
+    assert json.loads(out)["joins"][0]["waiver"]["reason"] == "Frozen snapshot"
+    assert project.run("verify", query)[0] == 1
+
+
+def test_directory_continues_after_an_error(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = project.folder / "features"
+    nested = folder / "extra"
+    nested.mkdir(parents=True)
+    (folder / "a_bad.sql").write_text("SELECT FROM WHERE")
+    (folder / "b_clean.SQL").write_text(SAFE)
+    (folder / "notes.txt").write_text("unrelated")
+    leaking = nested / "c_leak.sql"
+    leaking.write_text(LEAKY)
+
+    assert main(["check", str(folder), "--format", "json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["summary"] == {
+        "total": 3,
+        "with_findings": 1,
+        "not_fully_checked": 1,
+        "without_findings": 1,
+    }
+    assert [item["exit_code"] for item in report["files"]] == [2, 0, 1]
+    assert report["files"][0]["error"]
+
+    leaking.unlink()
+    assert main(["check", str(folder)]) == 2
+    out = capsys.readouterr().out
+    assert "2 files: 0 with findings, 1 not fully checked, 1 without findings" in out
 
 
 def test_passing_report_never_says_safe(project: Project) -> None:
@@ -179,9 +249,11 @@ def test_bad_config_exits_2(project: Project, text: str) -> None:
 
 
 def test_missing_files_exit_2(project: Project, capsys: pytest.CaptureFixture[str]) -> None:
+    empty = project.folder / "empty"
+    empty.mkdir()
     for arguments in (
         ["check", str(project.folder / "nope.sql")],
-        ["check", str(project.folder)],
+        ["check", str(empty)],
         ["check", str(project.folder / "query.sql"), "--config", str(project.folder / "nope.yml")],
         ["verify", str(project.folder / "query.sql"), "--db", str(project.folder / "nope.db")],
         ["verify", str(project.folder / "query.sql"), "--db", str(project.folder)],
