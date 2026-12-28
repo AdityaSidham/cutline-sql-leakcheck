@@ -1,0 +1,27 @@
+name: Incorrect checker result
+description: Report a wrong finding or a leak that the checker missed
+title: "Wrong checker result: "
+body:
+  - type: textarea
+    id: query
+    attributes:
+      label: SQL query
+      description: Include a minimal DuckDB query that reproduces the result.
+      render: sql
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: leakcheck.yml
+      description: Include the example ID, cutoff, and source clocks.
+      render: yaml
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Actual and expected results
+      description: Include the command, version, checker output, and what you expected. Add DuckDB setup SQL or verifier output if available.
+    validations:
+      required: true

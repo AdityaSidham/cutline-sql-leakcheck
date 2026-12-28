@@ -1,173 +1,293 @@
-# sql-leakcheck
+<a id="readme-top"></a>
 
-[![CI](https://github.com/AdityaSidham/cutline-sql-leakcheck/actions/workflows/ci.yml/badge.svg)](https://github.com/AdityaSidham/cutline-sql-leakcheck/actions/workflows/ci.yml)
+<div align="center">
 
-Catch training-data SQL that uses rows which were **not knowable at prediction time**.
+<a href="#getting-started"><img src=".github/readme/banner.jpg" alt="sql-leakcheck by Aditya Sidham. Catch future data in training-data SQL. A row of receipts sits on a desk, with one receipt past the prediction cutoff." width="100%"></a>
 
-A customer buys something on Monday. The row reaches the warehouse on Wednesday. You build a training example for a prediction made on Tuesday:
+<br>
+
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white&labelColor=0D1424)
+![DuckDB](https://img.shields.io/badge/DuckDB-2.0-FFF000?style=flat-square&logo=duckdb&logoColor=FFF000&labelColor=0D1424)
+![sqlglot](https://img.shields.io/badge/sqlglot-30-F3A86B?style=flat-square&labelColor=0D1424)
+[![CI](https://img.shields.io/github/actions/workflow/status/AdityaSidham/cutline-sql-leakcheck/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0D1424)](https://github.com/AdityaSidham/cutline-sql-leakcheck/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/badge/License-MIT-ECE9E1?style=flat-square&labelColor=0D1424)](LICENSE)
+
+**[See it](#screens)** &nbsp;|&nbsp; **[Architecture](#architecture)** &nbsp;|&nbsp; **[Rules](#checker-rules)** &nbsp;|&nbsp; **[Run it](#getting-started)** &nbsp;|&nbsp; **[Limits](#limits)** &nbsp;|&nbsp; **[v0.2.0](https://github.com/AdityaSidham/cutline-sql-leakcheck/releases/tag/v0.2.0)**
+
+</div>
+
+<br>
+
+A customer buys something on Monday. The warehouse sees it on Wednesday. A model making a prediction on Tuesday should have zero spend from that purchase, even if the SQL checks that the purchase date is before Tuesday. **sql-leakcheck catches training features that use data the model couldn’t have known yet.**
+
+`check` reads SQL for risky joins, windows, and aggregates. `verify` reruns the query on DuckDB with later-known data changed and reports which training examples moved.
+
+| **54** | **6** | **0** | **60 / 60** |
+|:---:|:---:|:---:|:---:|
+| correct static decisions | undecided | wrong | labels matched by `verify` |
+
+<sub>v0.2.0 results on the project's 60 labeled DuckDB queries. This corpus measures coverage of selected SQL patterns.</sub>
+
+<details>
+<summary><b>Table of contents</b></summary>
+
+<br>
+
+- [Screens](#screens)
+- [Features](#features)
+- [Architecture](#architecture)
+- [Checker rules](#checker-rules)
+- [Requirements](#requirements)
+- [Getting started](#getting-started)
+- [Configuration](#configuration)
+- [CLI reference](#cli-reference)
+- [Limits](#limits)
+- [Project structure](#project-structure)
+- [Tech stack](#tech-stack)
+- [Development](#development)
+- [Roadmap](#roadmap)
+- [Author](#author)
+
+</details>
+
+## Screens
+
+<p align="center">
+  <img src=".github/readme/screens.jpg" alt="Two sql-leakcheck demo sessions. The late-arrival query triggers LEAK001 and changes spend from 60 to 10. The corrected query returns NO FINDING and the verifier reproduces no leak." width="100%">
+</p>
+
+In the first run, bounding purchases by when they happened admits a row that arrived after the prediction. In the second run, bounding by when the warehouse saw each row removes the leak and keeps the examples with no history.
+
+<details>
+<summary>Full-size terminal captures</summary>
+
+<br>
+
+| Late purchase arrives after the cutoff | Query bounded by arrival time |
+|---|---|
+| [![Late-arrival CLI output](.github/readme/late-arrival.png)](.github/readme/late-arrival.png) | [![Corrected CLI output](.github/readme/corrected.png)](.github/readme/corrected.png) |
+
+</details>
+
+<p align="right"><a href="#readme-top">Back to top</a></p>
+
+## Features
+
+| Feature | What it does |
+|---|---|
+| **SQL checker** | Traces supported inner, left, and ASOF joins, renamed columns across CTEs, simple scalar subqueries, and top-level `UNION ALL` branches. |
+| **Time bounds** | Reads direct comparisons, relative `BETWEEN` ranges, literal interval offsets, and common truncations. |
+| **DuckDB verifier** | Replays each cutoff with later-known rows removed. With `raise_column` configured, it also perturbs values in both directions to expose leaks masked by `MAX()` or `MIN()`. |
+| **Stability checks** | Runs the original query in reversed and repeatably shuffled row order and flags results that depend on tie ordering. |
+| **Directory checks** | Checks a tree of SQL files, reports errors per file, and returns a summary in text or JSON. |
+| **Inline waivers** | Records the required reason when one specific finding is waived and reports any unused waiver. |
+
+## Architecture
+
+```mermaid
+flowchart TB
+    SQL[Feature SQL] --> Check[check: parse and trace]
+    SQL --> Verify[verify: run in DuckDB]
+    Config[Known-by clocks and example IDs] --> Check
+    Config --> Verify
+    Check --> Rules[Apply temporal rules]
+    Rules --> Static[Findings and undecided uses]
+    DB[(Read-only DuckDB file)] --> Verify
+    Verify --> Stable[Check row coverage and result stability]
+    Stable --> Trials[Change later-known rows per cutoff]
+    Trials --> Witness[Reproduce changed values or missing examples]
+```
+
+- `check` uses SQLGlot to trace the arrival clock and preserve example identity across supported SQL scopes.
+- `verify` checks the result contract, then changes one timed source at a time and all together. For each cutoff it compares only examples with that cutoff. It repeats differences before reporting them and names a source when changing that source alone reproduces the result.
+- The verifier attaches the DuckDB file read-only and disables file, network, and extension access for the query.
+
+<p align="right"><a href="#readme-top">Back to top</a></p>
+
+## Checker rules
+
+| Rule | What it flags | How to fix it |
+|---|---|---|
+| **`LEAK001`** | A join or scalar subquery can read rows that were known after the cutoff. Filtering on purchase time or an inclusive date cast can admit late arrivals. | Bind the configured `known_by` clock to the example cutoff within the join or subquery. |
+| **`LEAK002`** | A window can read or rank later-known rows. For example, `LAG` with newest arrivals first can look ahead in time. | Filter to rows known at prediction time before applying the window, then partition by the full example ID. |
+| **`LEAK003`** | A source aggregate can contain later-known rows because its inputs were grouped before applying the example cutoff. | Join and filter the source inputs per example, then aggregate. |
+
+For example, the first predicate below filters on when the customer paid. The second uses when the warehouse could see the row.
 
 ```sql
-LEFT JOIN purchases p
-  ON p.user_id = e.user_id
-  AND p.purchased_at <= e.predicted_at   -- looks right, and leaks
+-- LEAK001
+AND p.purchased_at <= e.predicted_at
+
+-- Arrival bound
+AND p.ingested_at <= e.predicted_at
 ```
 
-Monday is before Tuesday, so the purchase is counted. On Tuesday nobody could have seen it. The model trains on information it will never have in production, and its offline score is too good.
+`NO FINDING` covers the reported use of a source. The checker returns `NOT ANALYZED` when it cannot trace the example ID, cutoff, or window behavior.
 
-sql-leakcheck checks for this in two ways:
+## Requirements
 
-- **`verify`** runs your query on a DuckDB file, hides the rows that arrived after each cutoff, and shows which example changed. It needs data.
-- **`check`** reads the SQL for joins, windows and aggregates that can use later-known rows. It needs no data.
+- Python 3.11 or later and [uv](https://docs.astral.sh/uv/).
+- A DuckDB file with an examples table and any time-based source tables when running `verify`. `check` uses SQL and a config file.
 
-## Try it
+## Getting started
 
-You need [uv](https://docs.astral.sh/uv/). This runs the demo without a clone:
+### Try the demo from the release tag
 
 ```bash
-uvx --from git+https://github.com/AdityaSidham/cutline-sql-leakcheck sql-leakcheck demo
+uvx --from git+https://github.com/AdityaSidham/cutline-sql-leakcheck@v0.2.0 sql-leakcheck demo
 ```
 
-Or from a clone:
+### Clone and run
 
 ```bash
-git clone https://github.com/AdityaSidham/cutline-sql-leakcheck
+git clone https://github.com/AdityaSidham/cutline-sql-leakcheck.git
 cd cutline-sql-leakcheck
-uv run sql-leakcheck demo
+git switch --detach v0.2.0
+uv sync --locked
+uv run sql-leakcheck demo --dir demo-files
+
+uv run sql-leakcheck check demo-files/queries/02_late_arrival.sql
+uv run sql-leakcheck verify demo-files/queries/02_late_arrival.sql --db demo-files/demo.duckdb
 ```
 
-It runs five small queries through both checks: two missing or wrong bounds, one correct query, one bad fix, and one leak that changes which rows exist. To keep the files, run `uv run sql-leakcheck demo --dir demo-files` in the clone. Then:
+The demo covers two leaky queries, a corrected query, a query that drops examples without history, and a leak that changes which examples appear in the output.
 
-```console
-$ uv run sql-leakcheck verify demo-files/queries/02_late_arrival.sql --db demo-files/demo.duckdb
-LEAK EXPOSED  spend
-  example 1, cutoff 2024-01-02 09:00:00
-  baseline: 60.0    with later-known purchases rows removed: 10.0
-  source: purchases (reproduced alone), known by ingested_at
-  affected: 1 of 2 tested examples (spend: 1)
-  tested: 1 of 1 cutoff x 1 change
-Notes:
-  - Assumed knowable at the cutoff: training_examples columns user_id. A label among them would not be detected.
-  - Value changes skipped: no raise_column configured, so leaks hidden by MAX() or MIN() were not tested.
-  - Floats match within 1e-09 absolute or 1e-09 relative.
-```
-
-```console
-$ uv run sql-leakcheck check demo-files/queries/02_late_arrival.sql
-demo-files/queries/02_late_arrival.sql:11:1: LEAK001  purchases r
-  the join to purchases is bounded on event time, but this source is known by ingested_at. A row that happened before the cutoff and arrived after it is still used. Add to ON: AND r.seen <= e.predicted_at
-  trace: r.seen -> purchases.ingested_at
-```
-
-## Set up your project
-
-Install the command once. It then works in any folder without `uv run`:
+### Install the command
 
 ```bash
-uv tool install git+https://github.com/AdityaSidham/cutline-sql-leakcheck
+uv tool install git+https://github.com/AdityaSidham/cutline-sql-leakcheck@v0.2.0
 ```
 
-Put `leakcheck.yml` next to your queries, or in any folder above them:
+## Configuration
+
+Put `leakcheck.yml` next to your queries or in a parent folder. Use `--config` to choose a different file.
 
 ```yaml
 version: 1
 examples:
-  table: training_examples     # one row per prediction, without the label
+  table: training_examples
   id: [example_id]
-  cutoff: predicted_at         # what was knowable is decided at this moment
+  cutoff: predicted_at
 sources:
   purchases:
     event_time: purchased_at
     available_time: ingested_at
-    known_by: available_time   # required: available_time or event_time
-    raise_column: amount       # optional: a number that verify may raise
+    known_by: available_time
+    raise_column: amount
   country_codes:
-    static: true               # no time column; never changed
-tolerance: {absolute: 1e-9, relative: 1e-9}   # floats only
+    static: true
+tolerance: {absolute: 1e-9, relative: 1e-9}
 ```
 
-- A row was knowable if its `known_by` time is **at or before** the cutoff.
-- `known_by` has no default. Choosing `event_time` assumes rows arrive instantly, and every report says so.
-- Write tables outside the main schema as `schema.table`. If a name contains a dot, quote it: `'"daily.sales"'`.
-- The cutoff and `known_by` columns must have the same type. A `DATE` is never compared with a `TIMESTAMP`.
-- Your query must return the example ID, at least one feature, and exactly one row per example.
-
-## Exit codes
-
-| Code | Meaning |
+| Setting | What it controls |
 |---|---|
-| `0` | Nothing found. For `verify` this includes sampled runs, and the coverage is printed |
-| `1` | A leak: a reproduced one from `verify`, or `LEAK001` from `check` |
-| `2` | Not fully checked: missing or repeated rows, an unstable query, an unsupported query, bad input, or a crash |
+| `examples.id` | One or more columns that identify an example. The query must return those columns, at least one feature, and exactly one row per example. |
+| `examples.cutoff` | The prediction time. Its type must match each timed source's `known_by` column. |
+| `known_by` | Required for a timed source. Choose `available_time` for the arrival timestamp or `event_time` when the event is immediately available. Rows are knowable at or before the cutoff. |
+| `raise_column` | Optional numeric column the verifier can raise above the maximum and lower below the minimum in separate trials. |
+| `static` | Declares a source that stays fixed during verification. |
+| `tolerance` | Absolute and relative tolerances for floating-point values. The verifier notes changes below tolerance and may report `INCONCLUSIVE` when they exceed ordinary rounding. |
 
-A leak wins over `2`. Add `--format json` for machine-readable output. It lists about 100 changed values at most, with `witnesses_total` and `affected_examples` giving the full counts.
+Use `schema.table` outside the default schema. Quote an identifier containing a literal dot, for example `'"daily.sales"'`. Keep labels out of the examples table.
 
-## How `verify` works
+<p align="right"><a href="#readme-top">Back to top</a></p>
 
-1. It opens your database read-only and turns off file, network and extension access.
-2. It runs the query, then runs it again, then with the source rows reversed and in two repeatable shuffled orders. If the results differ, the query is `INCONCLUSIVE`, and so are queries using `random()` or `now()`.
-3. For each distinct cutoff, it hides the rows known only after it, one source at a time and then all together. Only the examples **with that cutoff** are compared.
-4. With `raise_column`, it also raises later-known values above the maximum and lowers them below the minimum in separate runs. This can expose leaks hidden by `MAX()` or `MIN()`.
-5. Every difference is run again before it is reported. A source is named only if changing it alone reproduces the difference.
+## CLI reference
 
-Float changes smaller than the `tolerance` do not count as leaks, but they are never silent. A note counts those that look like rounding. If one is larger than rounding usually causes, the result is `INCONCLUSIVE`, unless you set a larger tolerance than the default.
+| Command | What it does |
+|---|---|
+| `sql-leakcheck check features/query.sql` | Check one SQL file. |
+| `sql-leakcheck check features/` | Check SQL files recursively and summarize results. |
+| `sql-leakcheck verify features/query.sql --db data.duckdb` | Rerun one query against a DuckDB database. |
+| `sql-leakcheck demo --dir demo-files` | Run both checks on five examples and keep the demo files. |
 
-By default it tests an even sample of up to 200 cutoffs. Use `--max-cutoffs all` to test every one.
+Add `--format json` to `check` or `verify` for machine-readable output. Verification samples up to 200 cutoffs by default. Set `--max-cutoffs all` to use every cutoff. JSON includes a bounded witness list and full totals.
 
-## What `check` understands
+| Exit code | Meaning |
+|:---:|---|
+| `0` | No unwaived finding, or no leak exposed in the tested data. |
+| `1` | An unwaived checker finding or a reproduced leak. Takes precedence when a directory also has incomplete checks. |
+| `2` | Incomplete check, invalid input, unstable result, or row coverage error. |
 
-| Rule | What it flags | How to fix it |
-| --- | --- | --- |
-| `LEAK001` | A join or scalar subquery can admit rows after the cutoff. Event time and inclusive date casts can admit late arrivals. | Limit the source's `known_by` time inside the join or subquery. |
-| `LEAK002` | A window can read or rank later-known rows. For example, `LAG` with newest arrivals first can read from the future. | Bound the input by arrival time and partition by the complete example ID. |
-| `LEAK003` | A feature was aggregated before the input rows were bounded by an example's cutoff. | Join and bound the input rows for each example, then aggregate. |
+### Waivers
 
-The checker recognizes inner and left joins, ASOF inequalities, chains of CTEs that select and rename columns, and separate feature CTEs joined on the complete example ID. It also handles simple scalar aggregates and latest-row subqueries, supported top-level `UNION ALL` branches, and windows whose arrival order or per-example input can be traced. Direct time bounds, relative `BETWEEN` ranges, integer interval offsets, and common truncations are supported.
-
-The example ID must stay traceable. Dynamic offsets, unresolved window frames, and conditions whose effect on arrival time is unclear can produce `NOT ANALYZED`. `NO FINDING` covers the use of the source named in the report.
-
-### Check a folder
-
-```bash
-uv run sql-leakcheck check features/
-```
-
-Directory checks recurse into subfolders, report errors per file, and print a summary. A finding sets exit code `1`. With zero findings, incomplete checks set exit code `2`. Use `--format json` for per-file results and summary counts.
-
-### Waive a finding
-
-Place a comment on the reported line or the line above it. Each waiver applies once and needs a reason.
+Place the comment on the reported line or the line above. A waiver applies once and requires a reason.
 
 ```sql
 -- leakcheck: ignore LEAK001 reason="The upstream snapshot is frozen at prediction time"
 LEFT JOIN snapshots s ON s.customer_id = e.customer_id
 ```
 
-Reports include waived findings with their reasons and list unused waivers. `verify` ignores waivers and still tests the query on rows.
+Reports include waived findings with their reasons and unused waivers. `verify` runs independently of the comments.
 
 ## Limits
 
-**A clean result is not proof that a query has no leak.** It means that these changes, on this data, exposed nothing.
+Verification coverage applies to the rows, cutoffs, and changes tested. Sampling can miss rare leaks, and the fixed row orders can miss some unstable ties.
 
-- **Sampling** can miss leaks that affect few cutoffs.
-- **Labels:** leave them out of the examples table. A label used as a feature is not detected. Each report lists the examples columns it assumed were knowable.
-- **Overwritten rows:** a table that is updated in place cannot show what it held at an earlier cutoff. Use append-only sources.
-- **Leaks between examples**, such as an average over all examples, are not detected, because the examples table is never changed.
-- **Numeric extrema:** testing `MIN()` and `MAX()` requires a configured `raise_column` and replacement values within the column's type.
-- **Row order:** the stability check tries a fixed set of row orders, so it can still miss unstable ties.
-- **`check` can raise a false alarm** if a join is safe for a reason it cannot see, such as `p.snapshot_date = e.snapshot_date` on snapshots that always arrive in time. Run `verify` to settle it.
-- **Time zone:** queries run in UTC. If your pipeline uses another time zone, casting a `TIMESTAMPTZ` to a date can give a different day there.
-- **Database objects:** a query that uses macros or custom types saved in your database does not run. If a table is really a view that uses `now()`, that is not noticed.
-- **DuckDB SQL only.** The DuckDB and sqlglot versions are capped, because the checks depend on their details.
+- Use append-only source histories. A current table that overwrote old values cannot represent the earlier row state.
+- Verification keeps the examples table fixed, so labels inside it and leakage between examples are outside its coverage.
+- `MIN()` and `MAX()` probes need a configured numeric `raise_column` and representable replacement values.
+- Static findings are limited by the SQL and the source clocks. A snapshot convention that exists outside the SQL can produce a false alarm.
+- Queries use DuckDB SQL and UTC. Database macros, custom types, and volatile behavior hidden inside views have limited coverage.
+
+## Project structure
+
+```text
+cutline-sql-leakcheck/
+├── src/sql_leakcheck/
+│   ├── static_rule.py      SQL scopes, lineage, and static findings
+│   ├── window_rule.py      time direction and window frames
+│   ├── verify.py           cutoff trials and leak witnesses
+│   └── demo/               five reproducible queries
+├── tests/
+│   └── answer_key.py       60 labeled DuckDB queries and scoring
+├── .github/
+│   ├── readme/             banner and CLI captures
+│   └── workflows/ci.yml    Python 3.11, 3.12, and 3.13
+└── CHANGELOG.md
+```
+
+## Tech stack
+
+| Layer | Choice |
+|---|---|
+| CLI and reports | Python, argparse, text and JSON |
+| Query parser | SQLGlot |
+| Query execution | DuckDB |
+| Configuration | YAML, Pydantic |
+| Verification | pytest, Hypothesis, GitHub Actions |
 
 ## Development
 
 ```bash
-uv sync
+uv sync --locked
+uv run ruff check
+uv run ruff format --check
+uv run mypy
 uv run pytest -n auto
 uv run python tests/answer_key.py
-uv run ruff check && uv run mypy
 ```
 
-The 60-query DuckDB answer key reports development and evaluation scores separately. CI requires at least 45 correct static decisions, zero wrong answers, and verifier agreement with every label. These authored fixtures measure coverage of selected query shapes. The tests also include generated queries and random databases with planted leaks.
+CI requires 45 or more correct static decisions, zero wrong answers, and verifier agreement with every label. The test suite also includes generated SQL and random databases with planted leaks.
 
-Next steps are in [docs/ROADMAP.md](docs/ROADMAP.md). MIT licence.
+## Roadmap
+
+- [x] Point-in-time join, subquery, window, and aggregate checks
+- [x] DuckDB reruns with row removal, numeric probes, and stability checks
+- [x] Directory checks, inline waivers, and the 60-query answer key
+- [ ] SARIF reports and a reusable GitHub Action
+- [ ] Evaluate coverage on SQL from real feature-engineering projects
+
+See the [changelog](CHANGELOG.md), [roadmap](docs/ROADMAP.md), and [MIT license](LICENSE).
+
+<p align="right"><a href="#readme-top">Back to top</a></p>
+
+## Author
+
+**Aditya Sidham**, applied AI, iOS, and backend engineer in Los Angeles.
+
+[![Website](https://img.shields.io/badge/adityasidham.site-7C93FF?style=for-the-badge&labelColor=0D1424)](https://adityasidham.site)
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/in/adityasidham/)
+[![GitHub](https://img.shields.io/badge/More%20projects-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/AdityaSidham)
+
+Found a wrong checker result? [Open an issue](https://github.com/AdityaSidham/cutline-sql-leakcheck/issues/new/choose).
