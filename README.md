@@ -12,7 +12,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/AdityaSidham/cutline-sql-leakcheck/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0D1424)](https://github.com/AdityaSidham/cutline-sql-leakcheck/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/License-MIT-ECE9E1?style=flat-square&labelColor=0D1424)](LICENSE)
 
-**[See it](#screens)** &nbsp;|&nbsp; **[Architecture](#architecture)** &nbsp;|&nbsp; **[Rules](#checker-rules)** &nbsp;|&nbsp; **[Run it](#getting-started)** &nbsp;|&nbsp; **[Limits](#limits)** &nbsp;|&nbsp; **[v0.2.1](https://github.com/AdityaSidham/cutline-sql-leakcheck/releases/tag/v0.2.1)**
+**[See it](#screens)** &nbsp;|&nbsp; **[Architecture](#architecture)** &nbsp;|&nbsp; **[Rules](#checker-rules)** &nbsp;|&nbsp; **[Run it](#getting-started)** &nbsp;|&nbsp; **[Limits](#limits)** &nbsp;|&nbsp; **[Releases](https://github.com/AdityaSidham/cutline-sql-leakcheck/releases)**
 
 </div>
 
@@ -131,10 +131,10 @@ AND p.ingested_at <= e.predicted_at
 
 ## Getting started
 
-### Try the demo from the release tag
+### Try the demo without cloning
 
 ```bash
-uvx --from git+https://github.com/AdityaSidham/cutline-sql-leakcheck@v0.2.1 sql-leakcheck demo
+uvx --from git+https://github.com/AdityaSidham/cutline-sql-leakcheck sql-leakcheck demo
 ```
 
 ### Clone and run
@@ -142,7 +142,6 @@ uvx --from git+https://github.com/AdityaSidham/cutline-sql-leakcheck@v0.2.1 sql-
 ```bash
 git clone https://github.com/AdityaSidham/cutline-sql-leakcheck.git
 cd cutline-sql-leakcheck
-git switch --detach v0.2.1
 uv sync --locked
 uv run sql-leakcheck demo --dir demo-files
 
@@ -155,7 +154,7 @@ The demo covers two leaky queries, a corrected query, a query that drops example
 ### Install the command
 
 ```bash
-uv tool install git+https://github.com/AdityaSidham/cutline-sql-leakcheck@v0.2.1
+uv tool install git+https://github.com/AdityaSidham/cutline-sql-leakcheck
 ```
 
 ## Configuration
