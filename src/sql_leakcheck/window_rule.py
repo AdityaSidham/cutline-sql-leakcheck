@@ -4,6 +4,17 @@ from __future__ import annotations
 
 from sqlglot import exp
 
+_AGGREGATES = (exp.Sum, exp.Avg, exp.Max, exp.Min, exp.Count)
+
+
+def covers_whole_partition(window: exp.Window) -> bool:
+    """An aggregate window without ORDER BY or a frame reads every row of its partition."""
+    return (
+        isinstance(window.this, _AGGREGATES)
+        and not window.this.find(exp.Order, exp.Filter, exp.Query)
+        and not any(window.args.get(key) for key in ("alias", "order", "spec"))
+    )
+
 
 def window_reaches_future(window: exp.Window, *, descending: bool, event_time: bool) -> bool | None:
     if window.args.get("alias"):
@@ -29,7 +40,7 @@ def window_reaches_future(window: exp.Window, *, descending: bool, event_time: b
         if function.args.get("expressions"):
             return None
         return event_time or descending
-    if not isinstance(function, exp.Sum | exp.Avg | exp.Max | exp.Min | exp.Count):
+    if not isinstance(function, _AGGREGATES):
         return None
     if function.find(exp.Order, exp.Filter, exp.Query):
         return None

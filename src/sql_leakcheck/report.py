@@ -297,6 +297,12 @@ def check_text(result: CheckResult, query: str) -> str:
         if join.waiver:
             lines.append(f"  waiver on line {join.waiver.line}: {_wrap_free(join.waiver.reason)}")
     for waiver in result.unused_waivers:
+        if waiver.rule is None:
+            lines.append(
+                f"{query}:{waiver.line}: Waiver not understood. Write: "
+                '-- leakcheck: ignore LEAK001 reason="..."'
+            )
+            continue
         reason = _wrap_free(waiver.reason) or "missing or empty reason"
         lines.append(f"{query}:{waiver.line}: Unused waiver for {waiver.rule} ({reason})")
     if any(join.verdict is CheckVerdict.NOT_ANALYZED for join in result.joins):
@@ -305,7 +311,7 @@ def check_text(result: CheckResult, query: str) -> str:
 
 
 def _waiver_payload(waiver: Waiver) -> dict[str, Any]:
-    return {"rule": str(waiver.rule), "line": waiver.line, "reason": waiver.reason}
+    return {"rule": waiver.rule and str(waiver.rule), "line": waiver.line, "reason": waiver.reason}
 
 
 def _check_payload(result: CheckResult, query: str) -> dict[str, Any]:

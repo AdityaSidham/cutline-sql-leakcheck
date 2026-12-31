@@ -129,7 +129,9 @@ class CheckVerdict(StrEnum):
 
 @dataclass(frozen=True)
 class Waiver:
-    rule: CheckVerdict
+    """A comment that silences one finding. ``rule`` is None when the comment was not understood."""
+
+    rule: CheckVerdict | None
     line: int
     reason: str
 

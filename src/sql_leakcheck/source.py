@@ -18,7 +18,8 @@ from .models import CheckVerdict, Waiver
 _JOIN_WORDS = frozenset({"INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL", "ASOF",
                          "SEMI", "ANTI", "POSITIONAL"})  # fmt: skip
 
-_WAIVER = re.compile(r"^\s*leakcheck:\s*ignore\s+(LEAK00[123])\b(.*)$")
+_ADDRESSED = re.compile(r"\s*leakcheck(\s*:.*|\s*)", re.IGNORECASE)
+_WAIVER = re.compile(r"^\s*leakcheck\s*:\s*ignore\s+(LEAK00[123])\b(.*)$", re.IGNORECASE)
 _REASON = re.compile(r'^\s+reason="([^"]*)"\s*$')
 _COMMENT = re.compile(r"--|/\*|\*/")
 
@@ -34,12 +35,16 @@ class SourceText:
         for offset, comment in self._line_comments():
             match = _WAIVER.fullmatch(comment)
             if match is None:
+                if _ADDRESSED.fullmatch(comment):  # meant for us, so never ignore it in silence
+                    found.append(Waiver(None, self.place(offset)[0], ""))
                 continue
             rule, tail = match.groups()
             reason = _REASON.fullmatch(tail)
             found.append(
                 Waiver(
-                    CheckVerdict(rule), self.place(offset)[0], reason[1].strip() if reason else ""
+                    CheckVerdict(rule.upper()),
+                    self.place(offset)[0],
+                    reason[1].strip() if reason else "",
                 )
             )
         return found

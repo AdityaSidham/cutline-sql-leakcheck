@@ -12,6 +12,8 @@ from hypothesis import strategies as st
 
 import sql_leakcheck.cli as cli
 from sql_leakcheck.cli import main
+from sql_leakcheck.config import Config
+from sql_leakcheck.models import CheckResult
 
 LEAKY = JOIN.format(value="coalesce(sum(p.amount), 0)", bound="")
 # Alone, each source changes nothing: greatest() hides one behind the other.
@@ -134,6 +136,27 @@ def test_directory_continues_after_an_error(
     assert "2 files: 0 with findings, 1 not fully checked, 1 without findings" in out
 
 
+def test_directory_survives_a_crash_in_one_file(
+    project: Project, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = project.folder / "features"
+    folder.mkdir()
+    (folder / "a.sql").write_text("SELECT 'boom'")
+    (folder / "b.sql").write_text(LEAKY)
+    real = cli.check
+
+    def crash(query: str, config: Config) -> CheckResult:
+        if "boom" in query:
+            raise ValueError("unexpected")
+        return real(query, config)
+
+    monkeypatch.setattr(cli, "check", crash)
+    assert main(["check", str(folder)]) == 1
+    out = capsys.readouterr().out
+    assert "error: internal error, so this file was not checked: ValueError: unexpected" in out
+    assert "2 files: 1 with findings, 1 not fully checked, 0 without findings" in out
+
+
 def test_passing_report_never_says_safe(project: Project) -> None:
     code, out, _ = project.run("verify", SAFE)
     assert code == 0
@@ -195,8 +218,7 @@ def test_check_report(project: Project) -> None:
     assert "LEAK001  p\n" in out
     assert "trace: p.seen -> p.seen" in out
     assert project.run("check", SAFE)[0] == 0
-    project.config(P % "", Q)
-    code, out, _ = project.run("check", BOTH)
+    code, out, _ = project.run("check", LEAKY.replace("p.u = e.u", "p.u = e.u OR p.u = 0"))
     assert code == 2
     assert "NOT ANALYZED is not a pass" in out
     code, out, _ = project.run("check", "SELECT id, 1 AS v FROM ex")

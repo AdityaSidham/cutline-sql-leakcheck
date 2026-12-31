@@ -24,7 +24,7 @@ from .guard import inspect_query
 from .models import CheckResult, CheckVerdict, JoinResult, LeakcheckError
 from .sandbox import quote
 from .source import SourceText
-from .window_rule import window_reaches_future
+from .window_rule import covers_whole_partition, window_reaches_future
 
 logging.getLogger("sqlglot").setLevel(logging.CRITICAL)
 
@@ -252,20 +252,28 @@ class _Checker:
         return len(positions) == 1
 
     def _feature_joins(self) -> dict[Scope, tuple[str, tuple[str, ...]]]:
-        if len(self._example_scopes) < 2 or any(not scope.is_cte for scope in self._example_scopes):
-            return {}
+        """Feature CTEs, each one row set per example, that the final SELECT joins by example ID.
+
+        The final SELECT may start from the examples table or from one of the features.
+        """
         root = next(scope for scope in self._scopes if scope.is_root)
-        if not isinstance(root.expression, exp.Select):
-            return {}
-        refs = [ref for ref in self._references if ref.scope is root]
+        features = self._example_scopes - {root}
         if (
-            len(refs) != len(self._example_scopes)
-            or {ref.source for ref in refs} != self._example_scopes
+            len(self._example_scopes) < 2
+            or any(not scope.is_cte for scope in features)
+            or not isinstance(root.expression, exp.Select)
         ):
+            return {}
+        refs = [ref for ref in self._references if ref.scope is root and ref.source in features]
+        others = [ref for ref in self._references if ref.scope is root and ref not in refs]
+        if len(refs) != len(features) or {ref.source for ref in refs} != features:
+            return {}
+        from_examples = self._reads_examples(root) if root in self._example_scopes else None
+        if len(others) != (from_examples is not None):
             return {}
         start = root.expression.args.get("from_")
         left = next((ref for ref in refs if start and ref.node is start.this), None)
-        if left is None:
+        if left is None and from_examples is None:
             return {}
         keys: dict[Scope, tuple[str, tuple[str, ...]]] = {}
         try:
@@ -286,11 +294,17 @@ class _Checker:
                 )
         except _NotAnalyzed:
             return {}
-        assert isinstance(left.source, Scope)
-        left_alias, left_ids = keys[left.source]
-        for ref in refs:
-            if ref is left:
-                continue
+        if left is None:
+            assert from_examples is not None
+            left_alias, left_ids = from_examples, self._ids
+        else:
+            assert isinstance(left.source, Scope)
+            left_alias, left_ids = keys[left.source]
+        known = [(left_alias, left_ids)]  # tables already tied to the same example
+        order = [join.this for join in root.expression.args.get("joins") or []]
+        for ref in sorted(
+            (ref for ref in refs if ref is not left), key=lambda r: order.index(r.node)
+        ):
             assert isinstance(ref.source, Scope)
             right_alias, right_ids = keys[ref.source]
             join = ref.node.parent
@@ -306,12 +320,14 @@ class _Checker:
             if not all(
                 (a == b and a in using)
                 or any(
-                    _column_equality(condition, left_alias, a, right_alias, b)
+                    _column_equality(condition, alias, ids[index], right_alias, b)
                     for condition in conditions
+                    for alias, ids in known
                 )
-                for a, b in zip(left_ids, right_ids, strict=True)
+                for index, (a, b) in enumerate(zip(left_ids, right_ids, strict=True))
             ):
                 return {}
+            known.append((right_alias, right_ids))
         return dict.fromkeys(keys, (left_alias, left_ids))
 
     def _refuse_join_kinds(self, select: exp.Expr) -> None:
@@ -416,44 +432,32 @@ class _Checker:
             return []
         selected = _selects(reference)
         windows = {
-            item.alias_or_name.casefold(): window
+            item.alias_or_name.casefold(): found
             for item in selected
-            if isinstance(window := item.unalias(), exp.Window)
+            if (found := list(item.find_all(exp.Window)))
         }
         if not windows:
             return []
 
         clock = frozenset({source.clock.casefold()})
         by_output: dict[str, bool | None] = {}
-        for output, window in windows.items():
-            order = window.args.get("order")
-            sort = order.expressions if order else []
-            if not sort or not _plain_column(
-                sort[0].this, reference.alias, clock | _events(source)
-            ):
-                by_output[output] = None
-                continue
-            by_output[output] = window_reaches_future(
-                window,
-                descending=bool(sort[0].args.get("desc")),
-                event_time=_plain_column(sort[0].this, reference.alias, _events(source)),
-            )
+        for output, found in windows.items():
+            reaches = [self._looks_ahead(window, reference, clock, source) for window in found]
+            by_output[output] = True if True in reaches else None if None in reaches else False
 
         results = []
         for use in self._through_cte(reference, name, source, table, allow_windows=True):
             verdict = self._join(use)
             if verdict.verdict is CheckVerdict.NO_FINDING:
-                columns = {
-                    column.name.casefold()
-                    for item in _selects(use.reference)
-                    for column in item.find_all(exp.Column)
-                    if column.table.casefold() in {"", use.alias}
-                }
-                used = [output for output in windows if output in columns]
+                columns, starred = _names_read(use.reference)
+                read = [output for output in windows if starred or output in columns]
+                used = [o for o in read if self._reaches_result(use.reference, frozenset({o}))]
+                future = next((output for output in used if by_output[output]), None)
                 if (
                     len(use.lineage) != 1
                     or not used
-                    or any(by_output[output] is None for output in used)
+                    or any(by_output[output] is None for output in read)
+                    or (future is None and any(by_output[output] for output in read))
                 ):
                     verdict = replace(
                         verdict,
@@ -461,12 +465,12 @@ class _Checker:
                         message="the source window's order, frame or output could not be traced",
                         note=None,
                     )
-                elif future := next((output for output in used if by_output[output]), None):
+                elif future is not None:
                     verdict = replace(
                         verdict,
                         verdict=CheckVerdict.LEAK002,
                         message=(
-                            f"the source window on line {self._line(windows[future])} can read "
+                            f"the source window on line {self._line(windows[future][0])} can read "
                             "later-known rows before the join applies the cutoff. "
                             "Apply the window after bounding arrivals for each example"
                         ),
@@ -474,6 +478,46 @@ class _Checker:
                     )
             results.append(verdict)
         return results
+
+    def _reaches_result(self, reference: _Reference, names: frozenset[str]) -> bool:
+        """Whether these columns can affect the final result, and are not just dropped later."""
+        columns, starred = _names_read(reference)
+        if not starred and not names & columns:
+            return False
+        scope = reference.scope
+        if scope.is_root:
+            return True
+        in_list = {id(c) for item in _selects(reference) for c in item.find_all(exp.Column)}
+        if any(
+            id(column) not in in_list
+            and column.name.casefold() in names
+            and column.table.casefold() in {"", reference.alias}
+            for column in scope.columns
+        ):
+            return True  # it filters, groups or orders rows
+        passed = {
+            item.alias_or_name.casefold()
+            for item in _selects(reference)
+            if any(column.name.casefold() in names for column in item.find_all(exp.Column))
+        }
+        onward = frozenset(passed | (names if starred else set()))
+        return any(self._reaches_result(use, onward) for use in self._uses(scope))
+
+    def _looks_ahead(
+        self, window: exp.Window, reference: _Reference, clock: frozenset[str], source: Source
+    ) -> bool | None:
+        """Whether a window over raw rows can read rows that arrived after the current one."""
+        order = window.args.get("order")
+        if not order:
+            return covers_whole_partition(window) or None
+        first = order.expressions[0]
+        if not _plain_column(first.this, reference.alias, clock | _events(source)):
+            return None
+        return window_reaches_future(
+            window,
+            descending=bool(first.args.get("desc")),
+            event_time=_plain_column(first.this, reference.alias, _events(source)),
+        )
 
     def _point_window(
         self, reference: _Reference, name: str, source: Source, table: exp.Table
@@ -505,6 +549,10 @@ class _Checker:
             or _decorated(table)
             or len(raw.selects) != len(prediction.selects)
             or any(item.is_star for item in raw.selects)
+            or any(
+                item.find(exp.Window, exp.AggFunc, exp.Query, exp.UDTF) is not None
+                for item in (*raw.selects, *prediction.selects)
+            )
         ):
             return None
         uses = self._uses(union_scope)
@@ -636,11 +684,10 @@ class _Checker:
             or not isinstance(holder, exp.Subquery)
         ):
             raise _NotAnalyzed("it is read in a subquery outside the SELECT list")
-        item = holder.parent if isinstance(holder.parent, exp.Alias) else holder
         start = select.args.get("from_")
         if (
             not isinstance(select, exp.Select)
-            or item not in outer.expression.selects
+            or not _in_select_list(holder, outer.expression)
             or start is None
             or start.this is not table
             or _decorated(table)
@@ -650,46 +697,35 @@ class _Checker:
             raise _NotAnalyzed("it is read in a subquery with an unsupported shape")
 
         alias = reference.alias
-        value = select.selects[0].unalias()
-        order, limit = select.args.get("order"), select.args.get("limit")
         clock_names = frozenset({source.clock.casefold()})
+        events = _events(source)
 
-        def from_source(column: exp.Expr) -> bool:
-            return isinstance(column, exp.Column) and column.table.casefold() == alias
-
-        if isinstance(value, exp.AggFunc):
-            if not from_source(value.this) or order or limit:
-                raise _NotAnalyzed("it is read in a subquery with an unsupported aggregate")
-        elif (
-            not from_source(value)
-            or not order
-            or len(order.expressions) != 1
-            or not _is_column(order.expressions[0].this, alias, clock_names | _events(source))
-            or not limit
-            or not _integer(limit.expression, 1)
-        ):
-            raise _NotAnalyzed("it is read in a subquery whose selected rows are not clear")
-
+        # An unqualified name belongs to the subquery's own table if that table has it.
         def is_clock(node: exp.Expr) -> bool:
-            return _is_column(node, alias, clock_names)
+            return _plain_column(_bare(node), alias, clock_names)
+
+        def is_event(node: exp.Expr) -> bool:
+            return _plain_column(_bare(node), alias, events)
 
         def is_cutoff(node: exp.Expr) -> bool:
             return _is_column(node, examples, frozenset({self._cutoff}))
 
         where = select.args.get("where")
         predicates = _conjuncts(where.this if where else None)
-        time_names = clock_names | _events(source) | {self._cutoff}
-        bounded = False
-        for predicate in predicates:
-            bound = _time_bound(predicate, is_clock, is_cutoff)
-            if bound is CheckVerdict.NO_FINDING:
-                bounded = True
-                continue
-            upper = _upper_bound(predicate)
-            if upper and _is_column(upper[0], alias, _events(source)) and is_cutoff(upper[1]):
-                continue
-            if bound is None and not _is_plain(predicate, time_names):
-                raise _NotAnalyzed("the subquery uses an arrival filter the checker cannot trace")
+        bounds = [_time_bound(predicate, is_clock, is_cutoff) for predicate in predicates]
+        bounded = CheckVerdict.NO_FINDING in bounds
+        if not bounded:
+            self._refuse_unclear_scalar(select, holder, alias, clock_names | events)
+            for predicate, bound in zip(predicates, bounds, strict=True):
+                if not (
+                    bound is CheckVerdict.LEAK001
+                    or _event_bound(predicate, is_event, is_cutoff)
+                    or _window_start(predicate, lambda v: is_clock(v) or is_event(v), is_cutoff)
+                    or _is_plain(predicate, clock_names | events | {self._cutoff})
+                ):
+                    raise _NotAnalyzed(
+                        "the subquery uses an arrival filter the checker cannot trace"
+                    )
         joined = _Joined(name, source, reference, table, clock_names, _events(source), source.clock)
         if bounded:
             self._refuse_mixed_examples(outer, examples)
@@ -712,6 +748,36 @@ class _Checker:
             joined,
         )
 
+    def _refuse_unclear_scalar(
+        self, select: exp.Select, holder: exp.Expr, alias: str, times: frozenset[str]
+    ) -> None:
+        """Before calling a subquery a leak, be sure that a later row would change its value."""
+        value = select.selects[0].unalias()
+        order, limit = select.args.get("order"), select.args.get("limit")
+        columns = list(value.find_all(exp.Column))
+        conditional = (exp.Case, exp.If, exp.Filter, exp.Window, exp.Query)
+        if value.find(*conditional) or any(
+            column.name.casefold() == self._cutoff for column in columns
+        ):
+            raise _NotAnalyzed("it is read in a subquery with an unsupported value")
+        if value.find(exp.AggFunc):
+            if order or limit:
+                raise _NotAnalyzed("it is read in a subquery with an unsupported aggregate")
+        elif (
+            not isinstance(value, exp.Column)
+            or value.table.casefold() not in {"", alias}
+            or not order
+            or not _plain_column(_bare(order.expressions[0].this), alias, times)
+            or not limit
+            or not _integer(limit.expression, 1)
+        ):
+            raise _NotAnalyzed("it is read in a subquery whose selected rows are not clear")
+        step = holder.parent
+        while step is not None and not isinstance(step, exp.Select):
+            if isinstance(step, conditional):
+                raise _NotAnalyzed("it is read in a subquery inside a condition")
+            step = step.parent
+
     def _preaggregate(
         self, reference: _Reference, name: str, source: Source, table: exp.Table
     ) -> list[JoinResult]:
@@ -725,16 +791,25 @@ class _Checker:
             or start is None
             or start.this is not table
             or _decorated(table)
-            or not _only(select, {"expressions", "from_", "group"})
-            or not _only(group, {"expressions"})
+            or not _only(select, {"expressions", "from_", "where", "group"})
+            or not _only(group, {"expressions", "all"})
         ):
             return []
+        times = frozenset({source.clock.casefold()}) | _events(source)
+        where = select.args.get("where")
+        if not all(_is_plain(part, times) for part in _conjuncts(where.this if where else None)):
+            return []
+        grouped = group.expressions
+        if group.args.get("all"):  # GROUP BY ALL takes every output without an aggregate
+            grouped = [
+                value for item in select.selects if not (value := item.unalias()).find(exp.AggFunc)
+            ]
         fields = {
             column.name.casefold()
-            for column in group.expressions
+            for column in grouped
             if isinstance(column, exp.Column) and column.table.casefold() in {"", reference.alias}
         }
-        if not fields or len(fields) != len(group.expressions):
+        if not fields or len(fields) != len(grouped):
             return []
         keys, measurements, latest = set(), set(), set()
         for output in select.selects:
@@ -752,7 +827,7 @@ class _Checker:
                 and clock.table.casefold() in {"", reference.alias}
             ):
                 latest.add(alias)
-            elif isinstance(value, exp.Sum | exp.Avg | exp.Count | exp.Min | exp.Max):
+            elif isinstance(value, exp.AggFunc) and not value.find(exp.Case, exp.If, exp.Query):
                 measurements.add(alias)
             else:
                 return []
@@ -774,10 +849,15 @@ class _Checker:
             or _word(join, "kind") not in {"", "INNER", "OUTER"}
             or not _only(outer, {"expressions", "from_", "joins", "with_"})
             or not any(
-                _is_column(item.unalias(), use.alias, frozenset(measurements))
+                _plain_column(column, use.alias, measurements)
                 for item in outer.selects
+                if item.find(exp.Case, exp.If, exp.Query) is None
+                for column in item.find_all(exp.Column)
             )
         ):
+            return []
+        using = {key.name.casefold() for key in join.args.get("using") or []}
+        if using - keys:
             return []
         for condition in _conjuncts(join.args.get("on")):
             comparison = _upper_bound(condition)
@@ -796,7 +876,7 @@ class _Checker:
                 )
             ):
                 return []
-        if not join.args.get("on") or self._local_windows(use.scope):
+        if not (join.args.get("on") or using) or self._local_windows(use.scope):
             return []
         self._refuse_mixed_examples(use.scope, examples)
         return [
@@ -848,12 +928,14 @@ class _Checker:
         def is_clock(value: exp.Expr) -> bool:
             return _is_column(value, joined.alias, joined.clocks)
 
+        def is_event(value: exp.Expr) -> bool:
+            return _is_column(value, joined.alias, joined.events)
+
         def event_bound(condition: exp.Expr) -> bool:
-            comparison = _upper_bound(condition)
-            if comparison is None:
-                return False
-            early, late, _ = comparison
-            return _is_column(early, joined.alias, joined.events) and is_cutoff(late)
+            return _event_bound(condition, is_event, is_cutoff)
+
+        def starts(condition: exp.Expr) -> bool:
+            return _window_start(condition, lambda v: is_clock(v) or is_event(v), is_cutoff)
 
         on = _conjuncts(join.args.get("on"))
         where = _conjuncts(where_node.this if (where_node := select.args.get("where")) else None)
@@ -872,6 +954,18 @@ class _Checker:
         where_bounds = [_time_bound(condition, is_clock, is_cutoff) for condition in where]
         in_on = CheckVerdict.NO_FINDING in on_bounds
         in_where = CheckVerdict.NO_FINDING in where_bounds
+        if in_where and not in_on and _word(join, "method") == "ASOF":
+            if CheckVerdict.LEAK001 in on_bounds:
+                raise _NotAnalyzed("the ASOF condition and WHERE limit arrivals in opposite ways")
+            return self._result(
+                CheckVerdict.LEAK001,
+                joined.name,
+                node,
+                joined.table,
+                f"WHERE runs after ASOF has picked a row from {joined.name}, so a later-known row "
+                f"can still replace the right one. {self._asof_fix(joined)}",
+                joined,
+            )
         if in_on or in_where:
             self._refuse_mixed_examples(scope, examples)
             note = None
@@ -897,7 +991,7 @@ class _Checker:
                 future_bound = condition
             elif event_bound(condition):
                 by_event = True
-            elif not _is_plain(condition, times):
+            elif not starts(condition) and not _is_plain(condition, times):
                 raise _NotAnalyzed(
                     f"this join condition is not supported: {_short(condition)} "
                     f"(line {self._line(condition)})"
@@ -906,10 +1000,10 @@ class _Checker:
         for condition, bound in zip(where, where_bounds, strict=True):
             if bound is CheckVerdict.LEAK001:
                 future_bound = condition
-            elif not event_bound(condition):
-                continue
-            else:
+            elif event_bound(condition):
                 by_event = True
+            elif not starts(condition):
+                continue
             allowed |= {id(column) for column in condition.find_all(exp.Column)}
         if self._local_windows(scope):
             if latest := self._latest_unbounded(scope, examples, joined):
@@ -937,18 +1031,26 @@ class _Checker:
         names = list(self._ids)
         while True:
             select = scope.expression
+            line = self._line(select)
             for window in self._local_windows(scope):
                 partition = window.args.get("partition_by") or []
-                if not all(
-                    any(_is_column(item, alias, frozenset({name})) for item in partition)
-                    for name in names
-                ):
+                if not all(_has_key(partition, {alias, ""}, name) for name in names):
                     raise _NotAnalyzed(f"a window on line {self._line(window)} can mix examples")
-            line = self._line(select)
+            if select.args.get("limit") or select.args.get("offset"):
+                raise _NotAnalyzed(f"LIMIT can choose between examples (line {line})")
             group = select.args.get("group")
             if group is not None and group.find(exp.GroupingSets, exp.Rollup, exp.Cube):
                 raise _NotAnalyzed(f"grouping sets can combine examples (line {line})")
-            names = [_carried(select, alias, name, line) for name in names]
+            carried = [_carried(select, alias, name, line) for name in names]
+            distinct = select.args.get("distinct")
+            if distinct is not None and (on := distinct.args.get("on")) is not None:
+                keys = on.expressions if isinstance(on, exp.Tuple) else [on]
+                if not all(
+                    _has_key(keys, {alias}, name) or _has_key(keys, {""}, output)
+                    for name, output in zip(names, carried, strict=True)
+                ):
+                    raise _NotAnalyzed(f"DISTINCT ON can choose between examples (line {line})")
+            names = carried
             if scope.is_root or (self._union and scope.scope_type is ScopeType.SET_OPERATION):
                 return
             uses = self._uses(scope)
@@ -1000,11 +1102,19 @@ class _Checker:
             return None
         return window
 
-    def _leak(self, joined: _Joined, by_event: bool, future_bound: exp.Expr | None) -> JoinResult:
-        clock = joined.config.clock
+    def _written_cutoff(self, joined: _Joined) -> str:
         start = joined.reference.scope.expression.args
         written = (start.get("from_") or start["from"]).this.alias_or_name
-        cutoff = f"{_sql(written)}.{_sql(self._config.examples.cutoff)}"
+        return f"{_sql(written)}.{_sql(self._config.examples.cutoff)}"
+
+    def _asof_fix(self, joined: _Joined) -> str:
+        """An ASOF join takes a single inequality, so the bound has to replace the one it has."""
+        cutoff = self._written_cutoff(joined)
+        return f"Compare {joined.clock} with {cutoff} in the ASOF condition instead"
+
+    def _leak(self, joined: _Joined, by_event: bool, future_bound: exp.Expr | None) -> JoinResult:
+        clock = joined.config.clock
+        cutoff = self._written_cutoff(joined)
         if future_bound is not None:
             problem = (
                 f"the time bound on {joined.name} can admit later-known rows: "
@@ -1026,6 +1136,8 @@ class _Checker:
         elif node.parent is not None and node.parent.args.get("using"):
             bound = f"{joined.clock} <= {cutoff}"
             fix = f"USING cannot hold a bound, so rewrite it as ON and add: AND {bound}"
+        elif isinstance(node.parent, exp.Join) and _word(node.parent, "method") == "ASOF":
+            fix = self._asof_fix(joined)
         else:
             fix = f"Add to ON: AND {joined.clock} <= {cutoff}"
         return self._result(
@@ -1069,7 +1181,11 @@ class _Checker:
         if not (self._union or self._features):
             return False
         home = self._column_scope.get(id(column))
-        return home in self._example_scopes and home is not joined.reference.scope
+        return (
+            home in self._example_scopes
+            and home is not joined.reference.scope
+            and not home.is_root  # the step that joins the features may still bound one of them
+        )
 
     def _may_be(self, column: exp.Column, joined: _Joined) -> bool:
         """Whether a column could carry a time of this join, erring towards yes."""
@@ -1198,6 +1314,30 @@ def _selects(reference: _Reference) -> list[exp.Expr]:
     return list(select.selects) if isinstance(select, exp.Select) else []
 
 
+def _in_select_list(node: exp.Expr, select: exp.Expr) -> bool:
+    while node.parent is not None and node.parent is not select:
+        node = node.parent
+    return node.parent is select and node.arg_key == "expressions"
+
+
+def _names_read(reference: _Reference) -> tuple[set[str], bool]:
+    """Columns that a SELECT may read from one of its tables, in any clause, and any ``*``."""
+    select, scope = reference.scope.expression, reference.scope
+    names = {
+        column.name.casefold()
+        for column in scope.columns
+        if column.table.casefold() in {"", reference.alias}
+    }
+    for join in select.args.get("joins") or []:
+        names |= {key.name.casefold() for key in join.args.get("using") or []}
+    starred = any(
+        item.is_star
+        and (not isinstance(item, exp.Column) or item.table.casefold() == reference.alias)
+        for item in _selects(reference)
+    )
+    return names, starred
+
+
 def _carried(select: exp.Expr, alias: str, name: str, line: int) -> str:
     """The output name under which ``alias.name`` is passed on unchanged."""
     for item in select.selects if isinstance(select, exp.Select) else []:
@@ -1269,7 +1409,15 @@ def _projection(inner: _Reference, *, allow_windows: bool = False) -> dict[str, 
         names = [item.alias_or_name.casefold() for item in items]
         if len(names) != len(set(names)):
             raise _NotAnalyzed("its CTE selects a window alias more than once")
-        items = [item for item in items if not isinstance(item.unalias(), exp.Window)]
+        derived = [item for item in items if item.find(exp.Window)]
+        if any(
+            item.find(exp.Query)
+            or any(c.table.casefold() not in {"", inner.alias} for c in columns)
+            for item in derived
+            for columns in [list(item.find_all(exp.Column))]
+        ):
+            raise _NotAnalyzed("its CTE does more than select, rename and rank columns")
+        items = [item for item in items if item not in derived]
     outputs: dict[str, str] = {}
     for item in items:
         if item.is_star:
@@ -1307,6 +1455,15 @@ def _bare(node: exp.Expr) -> exp.Expr:
     while isinstance(node, exp.Paren):
         node = node.this
     return node
+
+
+def _has_key(keys: Collection[exp.Expr], tables: Collection[str], name: str) -> bool:
+    return any(
+        isinstance(key := _bare(item), exp.Column)
+        and key.table.casefold() in tables
+        and key.name.casefold() == name
+        for item in keys
+    )
 
 
 def _plain_column(node: exp.Expr, alias: str, names: Collection[str]) -> bool:
@@ -1374,6 +1531,40 @@ def _time_bound(
         if arrival_shift is not None:
             return CheckVerdict.NO_FINDING if arrival_shift >= 0 else CheckVerdict.LEAK001
     return None
+
+
+def _event_bound(
+    condition: exp.Expr,
+    is_event: Callable[[exp.Expr], bool],
+    is_cutoff: Callable[[exp.Expr], bool],
+) -> bool:
+    """An upper bound on event time, which says nothing about when a row arrived.
+
+    A bound some way before the cutoff may allow for a known delay, so it does not count.
+    """
+    if isinstance(condition, exp.Between):
+        high = _relative_time(condition.args["high"], is_cutoff)
+        if high is None or high < 0:
+            return False
+    elif comparison := _upper_bound(condition):
+        if is_event(comparison[0]) and is_cutoff(comparison[1]):
+            return True
+        return _time_bound(condition, is_event, is_cutoff) is CheckVerdict.LEAK001
+    return _time_bound(condition, is_event, is_cutoff) is not None
+
+
+def _window_start(
+    condition: exp.Expr,
+    is_time: Callable[[exp.Expr], bool],
+    is_cutoff: Callable[[exp.Expr], bool],
+) -> bool:
+    """A lower bound such as ``p.seen > e.cut - INTERVAL 30 DAY``. It keeps every later row."""
+    comparison = _upper_bound(condition)
+    return (
+        comparison is not None
+        and is_time(comparison[1])
+        and _relative_time(comparison[0], is_cutoff) is not None
+    )
 
 
 def _relative_time(

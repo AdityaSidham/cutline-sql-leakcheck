@@ -90,6 +90,14 @@ def _run(arguments: argparse.Namespace) -> tuple[str, int]:
                     result: CheckResult | str = _check_file(path, arguments.config)
                 except LeakcheckError as error:
                     result = str(error)
+                except Exception as error:  # one file must not stop the rest
+                    if str(error) == "Query interrupted":
+                        raise
+                    first = (str(error).strip() or type(error).__name__).splitlines()[0]
+                    result = (
+                        "internal error, so this file was not checked: "
+                        f"{type(error).__name__}: {first}"
+                    )
                 files.append(FileCheck(str(path), result))
             return check_directory(files, name, as_json)
         checked = _check_file(arguments.query, arguments.config)

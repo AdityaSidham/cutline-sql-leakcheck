@@ -51,8 +51,8 @@ def verdicts(query: str) -> list[tuple[str, CheckVerdict]]:
         (" AND NOT (p.amount > 100)", SKIP),
         (" AND false", SKIP),
         # Points the wrong way, or not a bound at all
-        (" AND p.seen >= e.cut", SKIP),
-        (" AND e.cut <= p.seen", SKIP),
+        (" AND p.seen >= e.cut", LEAK),
+        (" AND e.cut <= p.seen", LEAK),
         (" AND p.seen = e.cut", SKIP),
         (" AND p.seen <> e.cut", SKIP),
         # Not a positive, top-level condition
@@ -408,7 +408,7 @@ def test_suggested_fixes_are_valid_sql() -> None:
 @pytest.mark.parametrize(
     ("query", "message"),
     [
-        ("SELECT e.id, (SELECT sum(amount) FROM p WHERE p.u = e.u) v FROM ex e", "in a subquery"),
+        ("SELECT e.id, (SELECT p.amount FROM p WHERE p.u = e.u) v FROM ex e", "in a subquery"),
         ("SELECT e.id FROM ex e JOIN (SELECT * FROM p) q ON q.u = e.u", "subquery in FROM"),
         ("SELECT e.id FROM p JOIN ex e ON p.u = e.u AND p.seen <= e.cut", "does not start FROM"),
         ("SELECT p.u FROM p", "does not read the examples table"),
