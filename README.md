@@ -12,7 +12,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/AdityaSidham/cutline-sql-leakcheck/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0D1424)](https://github.com/AdityaSidham/cutline-sql-leakcheck/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/License-MIT-ECE9E1?style=flat-square&labelColor=0D1424)](LICENSE)
 
-**[See it](#screens)** &nbsp;|&nbsp; **[Architecture](#architecture)** &nbsp;|&nbsp; **[Rules](#checker-rules)** &nbsp;|&nbsp; **[Run it](#getting-started)** &nbsp;|&nbsp; **[Limits](#limits)** &nbsp;|&nbsp; **[v0.2.0](https://github.com/AdityaSidham/cutline-sql-leakcheck/releases/tag/v0.2.0)**
+**[See it](#screens)** &nbsp;|&nbsp; **[Architecture](#architecture)** &nbsp;|&nbsp; **[Rules](#checker-rules)** &nbsp;|&nbsp; **[Run it](#getting-started)** &nbsp;|&nbsp; **[Limits](#limits)** &nbsp;|&nbsp; **[v0.2.1](https://github.com/AdityaSidham/cutline-sql-leakcheck/releases/tag/v0.2.1)**
 
 </div>
 
@@ -22,11 +22,11 @@ A customer buys something on Monday. The warehouse sees it on Wednesday. A model
 
 `check` reads SQL for risky joins, windows, and aggregates. `verify` reruns the query on DuckDB with later-known data changed and reports which training examples moved.
 
-| **54** | **6** | **0** | **60 / 60** |
+| **55** | **5** | **0** | **60 / 60** |
 |:---:|:---:|:---:|:---:|
 | correct static decisions | undecided | wrong | labels matched by `verify` |
 
-<sub>v0.2.0 results on the project's 60 labeled DuckDB queries. This corpus measures coverage of selected SQL patterns.</sub>
+<sub>v0.2.1 results on the project's 60 labeled DuckDB queries. This corpus measures coverage of selected SQL patterns.</sub>
 
 <details>
 <summary><b>Table of contents</b></summary>
@@ -75,12 +75,12 @@ In the first run, bounding purchases by when they happened admits a row that arr
 
 | Feature | What it does |
 |---|---|
-| **SQL checker** | Traces supported inner, left, and ASOF joins, renamed columns across CTEs, simple scalar subqueries, and top-level `UNION ALL` branches. |
+| **SQL checker** | Traces supported inner, left, and ASOF joins, renamed columns across CTEs, feature CTEs joined back to the examples, scalar subqueries, and top-level `UNION ALL` branches. |
 | **Time bounds** | Reads direct comparisons, relative `BETWEEN` ranges, literal interval offsets, and common truncations. |
 | **DuckDB verifier** | Replays each cutoff with later-known rows removed. With `raise_column` configured, it also perturbs values in both directions to expose leaks masked by `MAX()` or `MIN()`. |
 | **Stability checks** | Runs the original query in reversed and repeatably shuffled row order and flags results that depend on tie ordering. |
 | **Directory checks** | Checks a tree of SQL files, reports errors per file, and returns a summary in text or JSON. |
-| **Inline waivers** | Records the required reason when one specific finding is waived and reports any unused waiver. |
+| **Inline waivers** | Records the required reason when one specific finding is waived. Unused and mistyped waivers are reported. |
 
 ## Architecture
 
@@ -109,7 +109,7 @@ flowchart TB
 | Rule | What it flags | How to fix it |
 |---|---|---|
 | **`LEAK001`** | A join or scalar subquery can read rows that were known after the cutoff. Filtering on purchase time or an inclusive date cast can admit late arrivals. | Bind the configured `known_by` clock to the example cutoff within the join or subquery. |
-| **`LEAK002`** | A window can read or rank later-known rows. For example, `LAG` with newest arrivals first can look ahead in time. | Filter to rows known at prediction time before applying the window, then partition by the full example ID. |
+| **`LEAK002`** | A window can read or rank later-known rows. For example, `LAG` with newest arrivals first can look ahead in time, and `SUM(...) OVER (PARTITION BY ...)` without an order reads every row. | Filter to rows known at prediction time before applying the window, then partition by the full example ID. |
 | **`LEAK003`** | A source aggregate can contain later-known rows because its inputs were grouped before applying the example cutoff. | Join and filter the source inputs per example, then aggregate. |
 
 For example, the first predicate below filters on when the customer paid. The second uses when the warehouse could see the row.
@@ -122,7 +122,7 @@ AND p.purchased_at <= e.predicted_at
 AND p.ingested_at <= e.predicted_at
 ```
 
-`NO FINDING` covers the reported use of a source. The checker returns `NOT ANALYZED` when it cannot trace the example ID, cutoff, or window behavior.
+`NO FINDING` covers the reported use of a source. The checker returns `NOT ANALYZED` when it cannot trace the example ID, cutoff, or window behavior. That includes steps that choose rows across examples, such as `LIMIT` inside a CTE. Run `verify` on those queries.
 
 ## Requirements
 
@@ -134,7 +134,7 @@ AND p.ingested_at <= e.predicted_at
 ### Try the demo from the release tag
 
 ```bash
-uvx --from git+https://github.com/AdityaSidham/cutline-sql-leakcheck@v0.2.0 sql-leakcheck demo
+uvx --from git+https://github.com/AdityaSidham/cutline-sql-leakcheck@v0.2.1 sql-leakcheck demo
 ```
 
 ### Clone and run
@@ -142,7 +142,7 @@ uvx --from git+https://github.com/AdityaSidham/cutline-sql-leakcheck@v0.2.0 sql-
 ```bash
 git clone https://github.com/AdityaSidham/cutline-sql-leakcheck.git
 cd cutline-sql-leakcheck
-git switch --detach v0.2.0
+git switch --detach v0.2.1
 uv sync --locked
 uv run sql-leakcheck demo --dir demo-files
 
@@ -155,7 +155,7 @@ The demo covers two leaky queries, a corrected query, a query that drops example
 ### Install the command
 
 ```bash
-uv tool install git+https://github.com/AdityaSidham/cutline-sql-leakcheck@v0.2.0
+uv tool install git+https://github.com/AdityaSidham/cutline-sql-leakcheck@v0.2.1
 ```
 
 ## Configuration
@@ -218,7 +218,7 @@ Place the comment on the reported line or the line above. A waiver applies once 
 LEFT JOIN snapshots s ON s.customer_id = e.customer_id
 ```
 
-Reports include waived findings with their reasons and unused waivers. `verify` runs independently of the comments.
+Reports include waived findings with their reasons, unused waivers, and comments that look like a waiver but could not be understood. `verify` runs independently of the comments.
 
 ## Limits
 
@@ -240,9 +240,10 @@ cutline-sql-leakcheck/
 │   ├── verify.py           cutoff trials and leak witnesses
 │   └── demo/               five reproducible queries
 ├── tests/
-│   └── answer_key.py       60 labeled DuckDB queries and scoring
+│   ├── answer_key.py       60 labeled DuckDB queries and scoring
+│   └── generated.py        random queries, judged by running them
 ├── .github/
-│   ├── readme/             banner and CLI captures
+│   ├── readme/             banner, social preview, and CLI captures
 │   └── workflows/ci.yml    Python 3.11, 3.12, and 3.13
 └── CHANGELOG.md
 ```
@@ -268,7 +269,7 @@ uv run pytest -n auto
 uv run python tests/answer_key.py
 ```
 
-CI requires 45 or more correct static decisions, zero wrong answers, and verifier agreement with every label. The test suite also includes generated SQL and random databases with planted leaks.
+CI requires 45 or more correct static decisions, zero wrong answers, and verifier agreement with every label. The test suite also writes random queries in every supported shape and runs each one, so a `NO FINDING` on a query that leaks fails the build.
 
 ## Roadmap
 
